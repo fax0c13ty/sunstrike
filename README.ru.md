@@ -1,10 +1,26 @@
-# Sunstrike
+![Sunstrike — Создавай продукт, а не инфраструктуру.](docs/sunstrike.svg)
 
-[English](README.md) · [Команды брокера](docs/commands.md) · [FastAPI](docs/fastapi.md)
+[**Установка**](#установка-для-команды) · [FastAPI](docs/fastapi.md) · [React + Vite](docs/quickstart-ru.md) · [Studio](dashboard/) · [Команды брокера](docs/commands.md) · [**English**](README.md)
 
-Sunstrike запускает FastAPI, локальный C++ брокер, мониторинг Studio и, при
-наличии фронтенда, Vite. Воркеры используют общий кэш и очереди. Для старта
-не нужно отдельно настраивать Redis или Docker.
+# Sunstrike для FastAPI
+
+**Одна команда запускает API, общий кэш, брокер задач и панель мониторинга.**
+Если в проекте есть Vite, Sunstrike запустит и его, а запросы к `/api` направит
+в FastAPI. Отдельно настраивать Redis, Docker и прокси не нужно.
+
+```sh
+sunstrike dev
+```
+
+| Задача | Решение |
+| --- | --- |
+| Кэшировать публичный ответ между воркерами Uvicorn | [`@sun.cache("5m")`](docs/fastapi.md#cache-public-responses) |
+| Вынести долгую операцию в фон | [`await sun.enqueue("render", job)` и отдельный воркер](README.md#run-a-worker) |
+| Найти медленные маршруты и проверить кэш | [Sunstrike Studio](dashboard/) |
+| Показать готовый фронтенд без Node.js | [`sunstrike serve`](docs/quickstart-ru.md) |
+
+В основе — брокер на C++20 с TTL, очередями и Pub/Sub. С ним можно работать
+напрямую из [Python](sdk/python/), [TypeScript](sdk/typescript/) и [C++](README.md#integrate).
 
 ## Установка для команды
 

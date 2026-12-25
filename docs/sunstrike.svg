@@ -1,0 +1,62 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"
+     viewBox="0 0 1280 344" width="1280" height="344" role="img" aria-labelledby="title desc">
+  <title id="title">Sunstrike</title>
+  <desc id="desc">Build features, not infrastructure. A lightning bolt cuts through a golden sunrise over blue mountain ridges.</desc>
+  <defs>
+    <radialGradient id="sky" cx="77%" cy="70%" r="65%">
+      <stop stop-color="#fc9852"/>
+      <stop offset=".24" stop-color="#91555b"/>
+      <stop offset=".49" stop-color="#364263"/>
+      <stop offset=".74" stop-color="#192e49"/>
+      <stop offset="1" stop-color="#101f34"/>
+    </radialGradient>
+    <linearGradient id="sun" x2="0" y2="1">
+      <stop stop-color="#ffe98b"/>
+      <stop offset=".52" stop-color="#ffbc38"/>
+      <stop offset="1" stop-color="#ff7237"/>
+    </linearGradient>
+    <linearGradient id="mist">
+      <stop stop-color="#142438"/>
+      <stop offset=".68" stop-color="#4b4863"/>
+      <stop offset="1" stop-color="#b26858"/>
+    </linearGradient>
+    <clipPath id="frame"><rect width="1280" height="344" rx="20"/></clipPath>
+    <path id="spark" d="M0-7 1.4-1.4 7 0 1.4 1.4 0 7-1.4 1.4-7 0-1.4-1.4Z"/>
+    <path id="s" d="M66 0H21Q0 0 0 20V29Q0 47 20 47H43V59H0V76H44Q65 76 65 56V48Q65 30 45 30H22V17H66Z"/>
+  </defs>
+  <g clip-path="url(#frame)">
+    <rect width="1280" height="344" fill="url(#sky)"/>
+    <g fill="#ffdda0">
+      <use xlink:href="#spark" x="758" y="71"/>
+      <use xlink:href="#spark" x="1172" y="107"/>
+      <use xlink:href="#spark" transform="translate(545 49) scale(.6)"/>
+      <use xlink:href="#spark" transform="translate(854 128) scale(.55)"/>
+      <path d="M62 56h2v2h-2zM294 39h3v3h-3zM617 80h2v2h-2zM826 31h2v2h-2zM1200 47h3v3h-3zM1108 64h2v2h-2zM717 138h2v2h-2zM1241 119h2v2h-2zM672 32h2v2h-2z"/>
+    </g>
+    <g fill="none" stroke="#ffc66c">
+      <circle cx="983" cy="174" r="139" opacity=".31"/>
+      <circle cx="983" cy="174" r="169" opacity=".16"/>
+      <circle cx="983" cy="174" r="211" opacity=".1"/>
+    </g>
+    <circle cx="983" cy="174" r="116" fill="url(#sun)"/>
+    <path fill="#ffcf86" opacity=".6" d="m693 186 130-8h67l-28 8zm97-26 59-4h25l-8 4zm266-15 119-8-31 8zm14 13 134-4-12 4z"/>
+    <path fill="#142438" d="m1028 37-112 147h70l-30 111 115-156h-73z"/>
+    <path fill="url(#mist)" d="m454 344 265-107 40 1 44-22 17 4 44-18 68 34 39-8 34 9 69-33 58-12 36-28 45 17 67-15v178z"/>
+    <path fill="#283955" d="m492 344 144-69 23-3 47-22 25 3 76-39 35 20 18 3 61 35 49 11 94-35 41-31 21-6 52-40 45 25 57-18v166z"/>
+    <path fill="#cf8062" d="m806 214 36 20 18 3 61 35-70-28 4 7zm372-43-52 40-21 6-41 31 52-26 17-3-8 9z"/>
+    <path fill="#182b44" d="m364 344 183-51 64-12 32 4 47-8 108 15 30-5 74 10 63-13 66-25 45-3 38-25 38-4 106-59 22 6v170z"/>
+    <path fill="#0d1b2e" d="m0 259 70 22 97-4 54 9 120 7 65-11 92 16 110-3 118 20 79-3 81 12 66-10 89-29 54-6 86-34 35-2 64-25v126H0Z"/>
+    <path fill="#ffb737" d="m962 273 39 11-52 12 46 4-99 44h-85l150-40-44-6 68-14z"/>
+    <g transform="translate(85 103) skewX(-10) scale(1.05)" fill="#fff9e9">
+      <use xlink:href="#s"/>
+      <path d="M74 0h22v53q0 6 6 6h12q6 0 6-6V0h22v55q0 21-23 21H97Q74 76 74 55Z"/>
+      <path d="M152 76V0h22l26 39V0h21v76h-21l-27-40v40Z"/>
+      <use xlink:href="#s" x="230"/>
+      <path d="M302 0h65v18h-22v58h-22V18h-21Z"/>
+      <path fill-rule="evenodd" d="M375 76V0h46q20 0 20 20v10q0 14-13 18l17 28h-25l-14-25h-9v25Zm22-59v17h18q5 0 5-5v-7q0-5-5-5Z"/>
+      <path d="M452 0h22v76h-22ZM485 0h22v29L530 0h25l-30 36 31 40h-27l-22-30v30h-22ZM563 0h60v17h-38v12h33v17h-33v13h38v17h-60Z"/>
+    </g>
+    <text x="76" y="237" font-family="'Trebuchet MS', 'DejaVu Sans', sans-serif"
+          font-size="32" fill="#ffce71">Build features, not infrastructure.</text>
+  </g>
+</svg>

@@ -1,20 +1,32 @@
-# Sunstrike
+![Sunstrike — Build features, not infrastructure.](docs/sunstrike.svg)
 
-**Private team preview** · [Русская версия](README.ru.md) · [Install a team build](#quick-start)
+[**Quick start**](#quick-start) · [FastAPI](docs/fastapi.md) · [React + Vite](#try-react-and-typescript) · [Studio](dashboard/) · [Broker commands](docs/commands.md) · [**Русский**](README.ru.md)
 
-Local infrastructure for FastAPI, backed by a C++20 key-value store and job
-broker. Start Uvicorn, the broker, Sunstrike Studio and optionally Vite with one command.
-Workers share a cache over a Unix socket on macOS and Linux or loopback TCP
-on Windows. No Redis server or Docker required.
+# Sunstrike for FastAPI
 
-Designed for hackathons, prototypes, and local tools. Cache a public endpoint,
-serve compressed static assets, enqueue jobs, and see which routes are slow.
-The standalone server and CLI work without Python or third-party libraries.
+**One command starts your API, a shared cache, a job broker and a live dashboard.**
+If your project uses Vite, Sunstrike starts it too and proxies `/api` to FastAPI.
+No Redis server, Docker setup or separate proxy config required.
 
-[FastAPI guide](docs/fastapi.md) · [Commands](docs/commands.md) · [Python](sdk/python/) ·
-[TypeScript](sdk/typescript/) · [Dashboard](dashboard/) · [Быстрый старт](docs/quickstart-ru.md)
+```sh
+sunstrike dev
+```
+
+| When you need to… | Use |
+| --- | --- |
+| Cache a public response across Uvicorn workers | [`@sun.cache("5m")`](docs/fastapi.md#cache-public-responses) |
+| Move slow work out of a request | [`await sun.enqueue("render", job)` and a worker](#run-a-worker) |
+| Find slow endpoints and check cache hits | [Sunstrike Studio](dashboard/) |
+| Demo a built SPA without a Node server | [`sunstrike serve`](#try-react-and-typescript) |
+
+Underneath is a [C++20 broker](#standalone-broker) with expiring keys, leased
+queues and pub/sub. Use it directly from [Python](sdk/python/),
+[TypeScript](sdk/typescript/) or [C++](#integrate).
 
 ## Quick start
+
+> **Private team preview.** Install the wheel for your commit, not a package
+> of the same name from PyPI. [Team builds and testing](docs/team-builds.md)
 
 Use 64-bit Python 3.10+ (3.12 recommended). Open **Actions → Team wheels**,
 select the agreed commit and download the artifact for your platform from
@@ -46,8 +58,7 @@ python -m pip install (Get-Item .\wheel\sunstrike-*.whl).FullName
 ```
 
 Alternatively, from a source checkout, `python -m pip install .` builds
-the same package locally with a C++20 compiler. This project is not published
-on PyPI. Do not install by package name. [Packaging and testing](docs/team-builds.md).
+the same package locally with a C++20 compiler.
 
 For a new project, use this as `main.py`:
 
@@ -98,7 +109,7 @@ Look for `X-Sunstrike-Cache: MISS`, then `HIT`. Studio reports requests,
 latency percentiles, errors and cache outcomes over the last minute. Press
 `Ctrl+C` in the first terminal to stop the stack.
 
-### Try React + TypeScript
+### Try React and TypeScript
 
 With the Python environment active and the previous stack stopped, install
 the [sample frontend](examples/frontend/) once with Node.js 22.12+ and npm:
