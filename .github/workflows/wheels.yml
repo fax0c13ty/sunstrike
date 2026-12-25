@@ -1,0 +1,43 @@
+name: Team wheels
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  wheel:
+    if: github.event.repository.private
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            target: cp312-manylinux_x86_64
+          - runner: macos-15
+            target: cp312-macosx_arm64
+          - runner: macos-15-intel
+            target: cp312-macosx_x86_64
+          - runner: windows-2022
+            target: cp312-win_amd64
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install cibuildwheel==4.4.0
+      # Only executables are native: a single py3-none wheel per platform.
+      - run: python -m cibuildwheel --only ${{ matrix.target }} --output-dir wheelhouse
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sunstrike-${{ matrix.target }}-${{ github.sha }}
+          path: wheelhouse/*.whl
+          if-no-files-found: error
+          retention-days: 14

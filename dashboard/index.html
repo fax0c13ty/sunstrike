@@ -1,0 +1,161 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Sunstrike Studio</title>
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/app.css">
+  <script defer src="/app.js"></script>
+</head>
+<body>
+  <svg class="sprites" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+    <symbol id="key" viewBox="0 0 24 24"><path d="M14 14a6 6 0 1 0-4-4l-8 8v4h4v-3h3v-3h3z"/><circle cx="16" cy="8" r="1"/></symbol>
+    <symbol id="queue" viewBox="0 0 24 24"><path d="M3 5h2m4 0h12M3 12h2m4 0h12M3 19h2m4 0h12"/></symbol>
+    <symbol id="memory" viewBox="0 0 24 24"><rect x="5" y="5" width="14" height="14" rx="2"/><path d="M9 9h6v6H9zM9 2v3m6-3v3M9 19v3m6-3v3M2 9h3m-3 6h3m14-6h3m-3 6h3"/></symbol>
+    <symbol id="network" viewBox="0 0 24 24"><path d="M9 3h6v6H9zM2 16h6v6H2zm14 0h6v6h-6zM5 16v-4h14v4m-7-4V9"/></symbol>
+    <symbol id="refresh" viewBox="0 0 24 24"><path d="M21 4v6h-6M3 20v-6h6m12-4a9 9 0 0 0-17-2m-1 6a9 9 0 0 0 17 2"/></symbol>
+    <symbol id="search" viewBox="0 0 24 24"><circle cx="10" cy="10" r="7"/><path d="m15 15 6 6"/></symbol>
+    <symbol id="plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+    <symbol id="arrow" viewBox="0 0 24 24"><path d="M4 12h16m-6-6 6 6-6 6"/></symbol>
+  </svg>
+  <header>
+    <div class="wrap row">
+      <svg class="logo" viewBox="0 0 36 36" aria-hidden="true">
+        <path d="M2 20a16 16 0 0 1 32 0H22l-6 13 1-11H2zm0 5h11M1 30h10m14-5h9m-12 5h10" />
+        <path class="bolt" d="M23 5 11 19h7l-2 11 11-15h-7z"/>
+      </svg>
+      <strong>Sunstrike <span>Studio</span></strong>
+      <nav class="row"><a href="#metrics">FastAPI</a><a href="#broker">Broker</a></nav>
+      <code id="endpoint">Loopback</code>
+      <span id="status" role="status">Connecting</span>
+    </div>
+  </header>
+  <main class="wrap">
+    <section id="metrics" aria-labelledby="overview">
+      <div class="row heading">
+        <h1 id="overview">FastAPI overview</h1>
+        <span id="live" role="status">Connecting…</span>
+        <small>Last 60 seconds</small>
+        <button id="poll"><svg aria-hidden="true"><use href="#refresh"/></svg>Refresh metrics</button>
+      </div>
+      <p id="metricsError" role="alert" hidden></p>
+      <div class="monitor">
+        <section class="panel traffic" aria-label="Request traffic">
+          <dl class="summary">
+            <div><dt>Requests</dt><dd id="requests">—</dd></div>
+            <div><dt>Req / sec</dt><dd id="rps">—</dd></div>
+            <div><dt>Errors</dt><dd id="errors">—</dd></div>
+            <div><dt>Bytes</dt><dd id="volume">—</dd></div>
+          </dl>
+          <div class="row chartTitle"><h2>Request rate</h2><small>Rolling average · req/s</small></div>
+          <div class="plot">
+            <span id="peak">—</span><span>0</span>
+            <svg id="chart" role="img" aria-label="Request rate history" viewBox="0 0 600 120" preserveAspectRatio="none">
+              <path d="M0 0H600M0 40H600M0 80H600M0 120H600"/>
+              <path id="area"/>
+              <path id="trend"/>
+            </svg>
+            <p id="chartNote">Waiting for metrics…</p>
+          </div>
+          <div class="row axis"><span>60s ago</span><span>30s</span><span>Now</span></div>
+        </section>
+        <section class="panel outcomes" aria-label="Cache and latency">
+          <div class="row"><h2>Cache hit ratio</h2><strong id="ratio">—</strong></div>
+          <p>Hits / (hits + misses)</p>
+          <svg class="bar" viewBox="0 0 100 1" preserveAspectRatio="none" aria-hidden="true">
+            <rect class="hits" height="1"/><rect class="misses" height="1"/>
+            <rect class="stale" height="1"/><rect class="bypass" height="1"/>
+          </svg>
+          <dl class="legend">
+            <div class="hits"><dt>Hits</dt><dd id="hits">—</dd></div>
+            <div class="misses"><dt>Misses</dt><dd id="misses">—</dd></div>
+            <div class="stale"><dt>Stale</dt><dd id="stale">—</dd></div>
+            <div class="bypass"><dt>Bypass</dt><dd id="bypass">—</dd></div>
+          </dl>
+          <h2>Latency <small>ms</small></h2>
+          <dl class="latency">
+            <div><dt>p50</dt><dd id="p50_ms">—</dd></div>
+            <div><dt>p95</dt><dd id="p95_ms">—</dd></div>
+            <div><dt>p99</dt><dd id="p99_ms">—</dd></div>
+          </dl>
+        </section>
+      </div>
+      <section class="panel routes" aria-labelledby="performance">
+        <div class="row"><h2 id="performance">Endpoint performance</h2><small id="sampleTime"></small></div>
+        <div class="scroll" role="region" aria-label="Endpoints by request count" tabindex="0">
+          <table>
+            <thead><tr><th>Route</th><th>Requests</th><th>p95 (ms)</th><th>Hits</th><th>Misses</th><th>Hit ratio</th><th>Errors</th></tr></thead>
+            <tbody id="routes"></tbody>
+          </table>
+        </div>
+        <p id="routeNote">Loading endpoints…</p>
+      </section>
+    </section>
+    <div class="row heading" id="broker">
+      <h2>Broker overview</h2>
+      <span id="timestamp"></span>
+      <button id="refreshButton"><svg aria-hidden="true"><use href="#refresh"/></svg>Refresh</button>
+    </div>
+    <p id="error" role="alert" hidden></p>
+    <dl class="panel stats">
+      <div><dt><svg aria-hidden="true"><use href="#key"/></svg>Keys</dt><dd id="keys">—</dd></div>
+      <div><dt><svg aria-hidden="true"><use href="#queue"/></svg>Queues</dt><dd id="queues">—</dd></div>
+      <div><dt><svg aria-hidden="true"><use href="#network"/></svg>Clients</dt><dd id="clients">—</dd></div>
+      <div><dt><svg aria-hidden="true"><use href="#memory"/></svg>Memory used</dt>
+        <dd><span id="used">—</span> <small id="limit"></small></dd>
+        <progress id="usage" aria-label="Memory usage" hidden></progress>
+      </div>
+    </dl>
+    <div class="workspace">
+      <section class="panel browser" aria-label="Data explorer">
+        <div class="row tabs" role="group" aria-label="Collection">
+          <button aria-pressed="true" data-kind="keys"><svg aria-hidden="true"><use href="#key"/></svg>Keys</button>
+          <button aria-pressed="false" data-kind="queues"><svg aria-hidden="true"><use href="#queue"/></svg>Queues</button>
+          <button id="new"><svg aria-hidden="true"><use href="#plus"/></svg><span id="newLabel">New key</span></button>
+        </div>
+        <label class="filter">
+          <svg aria-hidden="true"><use href="#search"/></svg>
+          <input type="search" id="prefix" aria-label="Filter by prefix" placeholder="Filter keys by prefix">
+        </label>
+        <div class="row tablehead"><span id="column">Key name</span><span id="count" role="status"></span></div>
+        <div id="items"></div>
+        <div id="empty">
+          <svg viewBox="0 0 144 96" aria-hidden="true">
+            <path class="rays" d="M72 4v12m-24-6 6 10m-23 6 10 6m55-22-6 10m23 6-10 6"/>
+            <circle cx="72" cy="50" r="26"/>
+            <path d="M11 82h122m-113-7h105"/>
+            <path class="box" d="m30 59 15-21h54l15 21v23H30z"/>
+            <path d="M43 59l8-13h42l8 13M51 53h42"/>
+            <path class="tray" d="M30 59h28l6 8h16l6-8h28v23H30z"/>
+          </svg>
+          <h2 id="emptyTitle">Loading…</h2>
+          <p id="hint"></p>
+        </div>
+      </section>
+      <section class="panel editor" aria-labelledby="title">
+        <div class="row editorhead"><h2 id="title">Set key</h2><code id="command">SET</code></div>
+        <form id="editor">
+          <fieldset id="fields" disabled>
+            <label><span id="nameLabel">Key name</span>
+              <input id="name" required autocomplete="off" spellcheck="false" placeholder="e.g. session:42">
+            </label>
+            <p id="detail" role="status" hidden></p>
+            <label><span id="valueLabel">Value</span>
+              <textarea id="value" spellcheck="false" rows="6" placeholder="Enter a value"></textarea>
+            </label>
+            <label><span id="durationLabel">Time to live</span> <small>Optional</small>
+              <input id="duration" placeholder="e.g. 30s" autocomplete="off" aria-describedby="durationHelp">
+            </label>
+            <p id="durationHelp"></p>
+            <p id="formError" role="alert" hidden></p>
+            <button class="primary" id="save"><span id="action">Set key</span><svg aria-hidden="true"><use href="#arrow"/></svg></button>
+          </fieldset>
+        </form>
+      </section>
+    </div>
+    <footer>Sunstrike Studio <span>/</span> Local broker console</footer>
+    <div role="status" id="notice"></div>
+  </main>
+</body>
+</html>

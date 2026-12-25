@@ -1,0 +1,402 @@
+"""Run a local Sunstrike broker, FastAPI, Studio and an optional frontend."""
+
+import argparse
+import errno
+import os
+from pathlib import Path
+import re
+import queue
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+from .discovery import discover_app, discover_frontend
+
+if os.name == "nt":
+    import psutil
+
+
+HOST = "127.0.0.1"
+PACKAGE = Path(__file__).resolve().parent
+EXE = ".exe" if os.name == "nt" else ""
+
+
+def _checkout():
+    for root in (*Path(__file__).resolve().parents, Path.cwd(), *Path.cwd().parents):
+        if (root / "src/server.cpp").is_file() and (root / "sdk/python/sunstrike").is_dir():
+            return root
+    return None
+
+
+def _is_broker(path):
+    if not path.is_file() or not os.access(path, os.X_OK):
+        return False
+    # A virtualenv's console script often shadows the native executable.
+    if Path(sys.argv[0]).exists() and path.samefile(sys.argv[0]):
+        return False
+    with path.open("rb") as stream:
+        header = stream.read(4096)
+    return not (header.startswith(b"#!") and
+                (b"sunstrike.dev" in header or b"load_entry_point" in header))
+
+
+def _binary(override, root):
+    name = override or os.getenv("SUNSTRIKE_BINARY")
+    if name and (os.path.dirname(name) or Path(name).is_file()):
+        path = Path(name).absolute()
+        if _is_broker(path):
+            return path
+        raise RuntimeError(f"{path} is not an executable Sunstrike broker")
+    if not name:
+        folders = [PACKAGE / "bin"]
+        if root:
+            folders.extend([root / "build", root / "build/Release"])
+        for folder in folders:
+            binary = folder / ("sunstrike" + EXE)
+            if _is_broker(binary):
+                return binary
+    for directory in os.get_exec_path():
+        path = Path(directory, name or "sunstrike").absolute()
+        if _is_broker(path):
+            return path
+    raise RuntimeError(f"Cannot find broker {name or 'sunstrike'}; build it or set --binary PATH")
+
+
+def _dashboard(root):
+    override = os.getenv("SUNSTRIKE_DASHBOARD")
+    if override:
+        path = Path(override)
+        if not path.is_file():
+            raise RuntimeError(f"SUNSTRIKE_DASHBOARD not found: {path}")
+        return path
+    if (PACKAGE / "dashboard/server.py").is_file():
+        return PACKAGE / "dashboard/server.py"
+    if root and (root / "dashboard/server.py").is_file():
+        return root / "dashboard/server.py"
+    print("Dashboard unavailable; set SUNSTRIKE_DASHBOARD to server.py", file=sys.stderr)
+    return None
+
+
+class _Shutdown(Exception):
+    pass
+
+
+class _Supervisor:
+    def __init__(self):
+        self.children = {}
+        self.stopping = False
+        self.ready = False
+        self.offline = False
+
+    def stop(self, signum, frame):
+        # Do not interrupt Popen between spawning and recording a child.
+        self.stopping = True
+
+    def check(self):
+        if self.stopping:
+            raise _Shutdown
+        for name, child in self.children.items():
+            status = child.poll()
+            if status is not None:
+                if name == "broker" and self.ready:
+                    if not self.offline:
+                        print("Broker offline; HTTP cache bypassed. Restart the stack to recover.",
+                              file=sys.stderr, flush=True)
+                        self.offline = True
+                    continue
+                raise RuntimeError(f"{name} exited unexpectedly (status {status})")
+
+    def start(self, name, command, **kwargs):
+        self.check()
+        if os.name == "nt":
+            kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+        else:
+            kwargs["start_new_session"] = True
+        child = subprocess.Popen(command, **kwargs)
+        self.children[name] = child
+        return child
+
+    def broker_port(self, child):
+        deadline = time.monotonic() + 10
+        # Windows selectors cannot wait for a subprocess pipe.
+        lines = queue.SimpleQueue()
+
+        def read_ready():
+            for line in child.stdout:
+                lines.put(line)
+                if line.startswith(b"READY "):
+                    return
+            lines.put(None)
+
+        threading.Thread(target=read_ready, daemon=True).start()
+        while time.monotonic() < deadline:
+            self.check()
+            try:
+                line = lines.get(timeout=0.1)
+            except queue.Empty:
+                continue
+            if line is None:
+                raise RuntimeError("broker closed stdout before READY")
+            match = re.fullmatch(rb"READY 127\.0\.0\.1:(\d{1,5})", line.strip())
+            if match and 1 <= int(match[1]) <= 65535:
+                return int(match[1])
+            print(line.decode(errors="replace"), flush=True)
+        raise RuntimeError("timed out waiting for broker READY")
+
+    def wait_http(self, endpoints):
+        deadline = time.monotonic() + 10
+        for name, port in endpoints.items():
+            while True:
+                self.check()
+                try:
+                    with socket.create_connection((HOST, port), timeout=0.1):
+                        break
+                except OSError:
+                    if time.monotonic() >= deadline:
+                        raise RuntimeError(f"{name} did not start on {HOST}:{port}") from None
+                    time.sleep(0.05)
+
+    def close(self):
+        # Stop app workers before the broker so lifespan shutdown can use it.
+        # The group may still exist after a reload/worker supervisor exits.
+        for child in reversed(self.children.values()):
+            if child is self.children.get("broker") and child.poll() is not None:
+                child.stdout.close()
+                continue
+            if os.name == "nt":
+                self._close_windows(child)
+            else:
+                self._close_posix(child)
+            child.wait()
+            if child.stdout:
+                child.stdout.close()
+
+    @staticmethod
+    def _close_windows(child):
+        if child.poll() is not None:
+            return
+        try:
+            group = psutil.Process(child.pid)
+            members = [*group.children(recursive=True), group]
+        except psutil.NoSuchProcess:
+            return
+        try:
+            child.send_signal(signal.CTRL_BREAK_EVENT)
+            _, members = psutil.wait_procs(members, timeout=5)
+        except OSError:
+            pass  # A service or CI runner may have no console.
+        for process in members:
+            try:
+                process.kill()
+            except psutil.NoSuchProcess:
+                pass
+
+    @staticmethod
+    def _close_posix(child):
+        try:
+            os.killpg(child.pid, signal.SIGTERM)
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                child.poll()
+                os.killpg(child.pid, 0)
+                time.sleep(0.05)
+            os.killpg(child.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+
+
+def _http_port(port, option):
+    # Reject an occupied port before a readiness probe can hit another server.
+    with socket.socket() as sock:
+        option = socket.SO_EXCLUSIVEADDRUSE if os.name == "nt" else socket.SO_REUSEADDR
+        sock.setsockopt(socket.SOL_SOCKET, option, 1)
+        try:
+            sock.bind((HOST, port))
+        except OSError as exc:
+            if exc.errno == errno.EADDRINUSE:
+                raise RuntimeError(f"Port {port} is busy. Use {option} 0 to pick a free port.") from None
+            raise
+        return sock.getsockname()[1]
+
+
+def _frontend(args):
+    if args.frontend is None:
+        return None
+    path = args.frontend.expanduser().resolve()
+    if not path.is_dir():
+        if args.mode == "serve" and path.name == "dist":
+            raise RuntimeError(f"No build at {path}. Run 'npm run build' in {path.parent} first.")
+        raise RuntimeError(f"frontend directory not found: {path}")
+    if args.mode == "dev":
+        if not (path / "package.json").is_file():
+            raise RuntimeError(f"expected package.json in {path}; point --frontend at the Vite project")
+        if not shutil.which("node"):
+            raise RuntimeError("Vite requires Node.js on PATH")
+    else:
+        if (path / "package.json").exists() or (path / "node_modules").exists():
+            raise RuntimeError("refusing to serve a source tree; use the built dist directory")
+        entry = path / "index.html"
+        if not entry.is_file() or not entry.resolve().is_relative_to(path):
+            raise RuntimeError(f"expected a built index.html in {path}; run your frontend build first")
+    return path
+
+
+def _run(args, supervisor, directory):
+    root = _checkout()
+    if args.app is None:
+        args.app, args.app_dir = discover_app(args.mode, root)
+        if args.frontend is None and not args.no_frontend:
+            args.frontend = discover_frontend(args.mode, demo=(
+                args.app == "examples.api:app" and root == Path.cwd()))
+    if not all(args.app.partition(":")[::2]):
+        raise RuntimeError("Expected module:app, for example main:app")
+    if args.app_dir is not None and not args.app_dir.is_dir():
+        raise RuntimeError(f"App directory not found: {args.app_dir}")
+    if args.mode == "serve" and args.frontend is None:
+        raise RuntimeError("No frontend build detected. Specify --frontend ./frontend/dist")
+    if args.frontend is None and (args.frontend_port is not None or args.api_prefix != "/api"):
+        raise RuntimeError("--frontend-port and --api-prefix require a frontend")
+    frontend = _frontend(args)
+    print(f"FastAPI: {args.app}" + (f" in {args.app_dir}" if args.app_dir else ""), flush=True)
+    if frontend:
+        print(f"{'Vite' if args.mode == 'dev' else 'SPA'}: {frontend} (API: {args.api_prefix})", flush=True)
+    dashboard = None if args.no_dashboard else _dashboard(root)
+    endpoints = {"App": _http_port(args.port, "--port")}
+    if dashboard:
+        endpoints["Dashboard"] = _http_port(args.dashboard_port, "--dashboard-port")
+    if frontend and args.mode == "dev":
+        port = args.frontend_port if args.frontend_port is not None else 5173
+        endpoints["Frontend"] = _http_port(port, "--frontend-port")
+    if len(set(endpoints.values())) != len(endpoints) or args.broker_port in endpoints.values():
+        raise RuntimeError("app, broker, dashboard and frontend need distinct ports")
+    if args.broker_port:
+        _http_port(args.broker_port, "--broker-port")
+    path = Path(directory) / "broker.sock"
+    command = [_binary(args.binary, root), "--port", str(args.broker_port)]
+    if os.name != "nt":
+        command.extend(["--socket", path])
+    if args.data_dir:
+        command.extend(["--data-dir", args.data_dir])
+    if args.max_bytes is not None:
+        command.extend(["--max-bytes", str(args.max_bytes)])
+    broker = supervisor.start("broker", command, stdout=subprocess.PIPE)
+    port = supervisor.broker_port(broker)
+    env = dict(os.environ, SUNSTRIKE_PORT=str(port))
+    if os.name == "nt":
+        env.pop("SUNSTRIKE_SOCKET", None)
+        print(f"Broker: {HOST}:{port}", flush=True)
+    else:
+        if not path.is_socket():
+            raise RuntimeError(f"broker did not create socket {path}")
+        env["SUNSTRIKE_SOCKET"] = str(path)
+        print(f"Broker: {HOST}:{port} (Unix socket: {path})", flush=True)
+    target = args.app
+    if args.mode == "serve":
+        env.update(SUNSTRIKE_ASGI_APP=args.app, SUNSTRIKE_DIST=str(frontend),
+                   SUNSTRIKE_API_PREFIX=args.api_prefix)
+        target = "sunstrike._serve:create_app"
+    uvicorn = [sys.executable, "-m", "uvicorn", target, "--host", HOST,
+               "--port", str(endpoints["App"]), "--workers", str(args.workers)]
+    if args.mode == "serve":
+        uvicorn.append("--factory")
+    # Resolve the bundled demo without changing how users' own apps are imported.
+    if args.app_dir is not None:
+        uvicorn.extend(["--app-dir", str(args.app_dir.resolve())])
+    elif args.app == "examples.api:app" and not Path("examples/api.py").is_file() and root:
+        uvicorn.extend(["--app-dir", str(root)])
+    if args.reload:
+        uvicorn.append("--reload")
+    if dashboard:
+        dashboard_env = os.environ.copy()
+        dashboard_env.pop("SUNSTRIKE_SOCKET", None)
+        supervisor.start("dashboard", [sys.executable, dashboard, "--port",
+                         str(endpoints["Dashboard"]), "--broker-port", str(port)], env=dashboard_env)
+    supervisor.start("uvicorn", uvicorn, env=env)
+    if "Frontend" in endpoints:
+        supervisor.start("vite", ["node", Path(__file__).with_name("vite.mjs"),
+                         str(endpoints["Frontend"]), str(endpoints["App"]), args.api_prefix],
+                         cwd=frontend)
+    supervisor.wait_http(endpoints)
+    supervisor.check()
+    supervisor.ready = True
+    for name, number in endpoints.items():
+        print(f"{name}: http://{HOST}:{number}", flush=True)
+    while True:
+        supervisor.check()
+        time.sleep(0.1)
+
+
+def client():
+    """Forward argv to the native client installed in the platform wheel."""
+    binary = PACKAGE / "bin" / ("sunstrike-cli" + EXE)
+    if os.name == "nt":
+        return subprocess.call([binary, *sys.argv[1:]])
+    os.execv(binary, [str(binary), *sys.argv[1:]])
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(prog="sunstrike", description=__doc__)
+    modes = parser.add_subparsers(dest="mode", required=True)
+    dev = modes.add_parser("dev", help="run FastAPI, optionally with Vite and HMR")
+    serve = modes.add_parser("serve", help="serve a built SPA through FastAPI without Node")
+    for command in (dev, serve):
+        command.add_argument("app", nargs="?", metavar="module:app", help="auto-detect if omitted")
+        command.add_argument("--app-dir", type=Path, help="Python import root for an explicit app")
+        command.add_argument("--binary", metavar="PATH")
+        command.add_argument("--port", type=int, default=8000)
+        command.add_argument("--broker-port", type=int, default=6380)
+        command.add_argument("--dashboard-port", type=int, default=8080)
+        command.add_argument("--workers", type=int, default=1)
+        command.add_argument("--no-dashboard", action="store_true")
+        command.add_argument("--data-dir")
+        command.add_argument("--max-bytes", type=int)
+        command.add_argument("--api-prefix", default="/api", help="backend path prefix (default: /api)")
+    frontend = dev.add_mutually_exclusive_group()
+    frontend.add_argument("--frontend", type=Path, metavar="DIR", help="Vite project directory")
+    frontend.add_argument("--no-frontend", action="store_true", help="skip Vite auto-discovery")
+    dev.add_argument("--frontend-port", type=int, help="Vite port (default: 5173)")
+    dev.add_argument("--reload", action="store_true")
+    serve.add_argument("--frontend", type=Path, metavar="DIST",
+                       help="public build output containing index.html")
+    serve.set_defaults(reload=False, frontend_port=None, no_frontend=False)
+    args = parser.parse_args(argv)
+    command = dev if args.mode == "dev" else serve
+    if args.app_dir is not None and not args.app:
+        command.error("--app-dir requires an explicit module:app")
+    if not re.fullmatch(r"(?:/[A-Za-z0-9_~-][A-Za-z0-9_.~-]*)+/?", args.api_prefix):
+        command.error("--api-prefix must be a path such as /api or /api/v1")
+    args.api_prefix = args.api_prefix.rstrip("/")
+    if not all(0 <= p <= 65535 for p in (args.port, args.broker_port, args.dashboard_port,
+                                         args.frontend_port or 0)):
+        command.error("ports must be in the range 0–65535")
+    if args.workers < 1 or (args.reload and args.workers != 1):
+        command.error("--workers must be positive and must be 1 with --reload")
+    if args.max_bytes is not None and args.max_bytes < 0:
+        command.error("--max-bytes must be nonnegative")
+
+    supervisor = _Supervisor()
+    previous = {sig: signal.signal(sig, supervisor.stop) for sig in (signal.SIGINT, signal.SIGTERM)}
+    try:
+        # Keep the path short even on macOS with a deep per-user TMPDIR.
+        with tempfile.TemporaryDirectory(prefix="sunstrike-", dir=None if os.name == "nt" else "/tmp") as directory:
+            try:
+                _run(args, supervisor, directory)
+            finally:
+                supervisor.close()
+    except _Shutdown:
+        return 0
+    except (OSError, RuntimeError) as exc:
+        print(f"sunstrike {args.mode}: {exc}", file=sys.stderr)
+        return 1
+    finally:
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

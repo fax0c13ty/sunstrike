@@ -1,0 +1,2 @@
+Sunstrike serves this file with Cache-Control, ETag and Last-Modified.
+Try a conditional request with the returned ETag in If-None-Match.

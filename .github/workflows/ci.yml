@@ -1,0 +1,52 @@
+name: CMake CI
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-test:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Configure
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON
+      - name: Build
+        run: cmake --build build --parallel
+      - name: Test
+        run: ctest --test-dir build --output-on-failure
+      - name: Test FastAPI and async SDK
+        run: |
+          python -m pip install -e 'sdk/python[fastapi,test]'
+          python tests/assets.py
+          python tests/spa.py
+          python tests/fastapi_integration.py
+          python tests/dev_stack.py
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Test fullstack CLI
+        run: |
+          npm --prefix examples/frontend ci
+          npm --prefix examples/frontend run build
+          python tests/fullstack.py
+      - name: Test Node SDK
+        run: |
+          npm --prefix sdk/typescript ci
+          npm --prefix sdk/typescript run build
+          ./build/sunstrike --port 0 > build/ready &
+          pid=$!
+          trap 'kill "$pid"' EXIT
+          for i in {1..50}; do
+            if grep -q '^READY ' build/ready; then break; fi
+            sleep 0.1
+          done
+          grep -q '^READY ' build/ready
+          npm --prefix sdk/typescript test -- "$(cut -d: -f2 build/ready)"

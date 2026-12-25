@@ -1,0 +1,99 @@
+# Sunstrike
+
+[English](README.md) · [Команды брокера](docs/commands.md) · [FastAPI](docs/fastapi.md)
+
+Sunstrike запускает FastAPI, локальный C++ брокер, мониторинг Studio и, при
+наличии фронтенда, Vite. Воркеры используют общий кэш и очереди. Для старта
+не нужно отдельно настраивать Redis или Docker.
+
+## Установка для команды
+
+Это закрытая тестовая сборка. **Не устанавливай `sunstrike` по имени из PyPI**:
+мы там проект не публиковали. Нужен 64-битный Python 3.10+ (рекомендуем 3.12).
+
+1. На GitHub открой **Actions → Team wheels** и выбери запуск для нужного коммита.
+2. В разделе **Artifacts** скачай ZIP для своей системы после успешной проверки.
+3. Распакуй один `.whl` в папку `wheel` в корне своего проекта.
+
+| Система | Что искать в имени артефакта |
+| --- | --- |
+| Linux x86-64, glibc 2.28+ | `manylinux_x86_64` |
+| macOS 13+, Apple Silicon | `macosx_arm64` |
+| macOS 13+, Intel | `macosx_x86_64` |
+| Windows x64 (экспериментально) | `win_amd64` |
+
+Компилятор не нужен. В пакет входят брокер, CLI, Python SDK и Studio.
+Для загрузки зависимостей Python понадобится интернет или локальное зеркало.
+
+**macOS / Linux**
+
+```sh
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install ./wheel/sunstrike-*.whl
+```
+
+**Windows PowerShell**
+
+```powershell
+py -3.12 -m venv .venv
+.\.venv\Scripts\Activate.ps1
+python -m pip install (Get-Item .\wheel\sunstrike-*.whl).FullName
+```
+
+Если PowerShell блокирует активацию, вызывай `.\.venv\Scripts\python.exe`
+и `.\.venv\Scripts\sunstrike.exe` напрямую. Менять политику системы не нужно.
+
+## Первый запуск
+
+Создай `main.py` или подключи `Sunstrike(app)` до регистрации маршрутов:
+
+```python
+from fastapi import FastAPI
+from sunstrike import Sunstrike
+
+app = FastAPI()
+sun = Sunstrike(app)
+
+@app.get("/api/products")
+@sun.cache("5m")
+async def products():
+    return ["poster", "sticker"]
+```
+
+```sh
+sunstrike dev
+```
+
+Открой [Swagger](http://127.0.0.1:8000/docs) и дважды вызови `GET /api/products`.
+В заголовках ответа ищи `X-Sunstrike-Cache: MISS`, затем `HIT`.
+[Studio](http://127.0.0.1:8080) показывает запросы, задержки и ошибки за минуту.
+Для остановки нажми `Ctrl+C`.
+
+Кэшируй только публичные GET-запросы без персональных данных. Кэш не заменяет
+проверку прав. При недоступности брокера обработчик продолжает выполняться,
+но прямые операции с хранилищем и очередями могут вернуть ошибку.
+
+## Работа в команде
+
+| Команда | Действие |
+| --- | --- |
+| `sunstrike dev --reload` | Перезапуск Python при изменениях, один воркер |
+| `sunstrike dev --workers 2` | Два HTTP-воркера, один брокер |
+| `sunstrike dev --no-frontend` | Только API, брокер и Studio |
+| `sunstrike dev app.main:app --app-dir backend --frontend web` | Явные пути вместо автоопределения |
+| `sunstrike serve` | Готовая сборка `dist` и API на порту 8000 |
+| `sunstrike dev --data-dir ./sunstrike-data` | Сохранение данных между запусками |
+| `sunstrike-cli PING` | Проверка связи с брокером из второго терминала |
+
+Для Vite установи зависимости фронтенда в `frontend`, `web` или `client`.
+В режиме разработки открой [порт 5173](http://127.0.0.1:5173). Запросы
+`fetch("/api/products")` идут через прокси в FastAPI. Для показа сначала
+собери фронтенд, например `npm --prefix frontend run build`, затем запусти
+`sunstrike serve`. В этом режиме Node.js не нужен, а правила Vite не применяются.
+
+Без `--data-dir` данные исчезают после остановки. Воркеры очередей запускаются
+отдельно. На Windows используется локальный TCP вместо Unix-сокета. Брокер
+и Studio не имеют авторизации и TLS: не открывай их в интернет.
+
+[Пример из репозитория](docs/quickstart-ru.md) · [Сборки и обратная связь](docs/team-builds.md)

@@ -1,0 +1,150 @@
+"""Shared cache coordination. Never retry an origin call after a broker failure."""
+
+import asyncio
+import hashlib
+import inspect
+import json
+import re
+import secrets
+import time
+from dataclasses import dataclass
+from functools import wraps
+
+
+def milliseconds(text: str) -> int:
+    match = re.fullmatch(r"([1-9][0-9]{0,10})(ms|s|m|h|d)", text)
+    if not match:
+        raise ValueError("Expected a duration such as 250ms, 30s or 5m")
+    units = {"ms": 1, "s": 1000, "m": 60000, "h": 3600000, "d": 86400000}
+    value = int(match[1]) * units[match[2]]
+    if value > 365 * units["d"]:
+        raise ValueError("Maximum cache lifetime is 365 days")
+    return value
+
+
+def digest(parts) -> str:
+    data = json.dumps(parts, separators=(",", ":"), allow_nan=False).encode()
+    return hashlib.sha256(data).hexdigest()
+
+
+@dataclass(frozen=True)
+class Policy:
+    ttl: int
+    stale: int
+    tag: str
+
+    @classmethod
+    def create(cls, ttl, stale, tag):
+        policy = cls(milliseconds(ttl), milliseconds(stale) if stale is not None else 0, tag)
+        if policy.ttl + policy.stale > 365 * 86400000:
+            raise ValueError("TTL plus stale window exceeds 365 days")
+        return policy
+
+
+@dataclass
+class Lookup:
+    state: str
+    value: bytes | None = None
+    key: str = ""
+    token: str = ""
+
+
+class Cache:
+    def __init__(self, broker, namespace, *, wait=2.0, lease="15s"):
+        self.broker = broker
+        self.prefix = "__sun:" + digest(namespace) + ":"
+        self.wait = wait
+        self.lease = f"{milliseconds(lease)}ms"
+
+    def generation(self, tag):
+        return self.prefix + "tag:" + digest(tag)
+
+    async def invalidate(self, tag: str):
+        """Rotate the tag so concurrent older computations cannot repopulate it."""
+        await self.broker.command("SET", self.generation(tag), secrets.token_hex(16))
+
+    async def lookup(self, policy, identity):
+        command = self.broker.command
+        try:
+            tag = self.generation(policy.tag)
+            generation = await command("GET", tag)
+            if generation is None:
+                # A random generation prevents eviction of a tag reviving old results.
+                await command("SET", tag, secrets.token_hex(16), "NX")
+                generation = await command("GET", tag)
+                if not generation:
+                    return Lookup("BYPASS")
+            key = self.prefix + digest([generation.decode(), policy.ttl, policy.stale, identity])
+            token = secrets.token_hex(16)
+            deadline = time.monotonic() + self.wait
+            pause = 0.01
+            while True:
+                value = await command("GET", key)
+                if value is not None:
+                    if not policy.stale or int.from_bytes(value[:8], "big") > time.time_ns():
+                        return Lookup("HIT", value[8:])
+                if await command("SET", key + ":lock", token, "NX", "TTL", self.lease):
+                    # A preceding owner may have committed between GET and SET NX.
+                    current = await command("GET", key)
+                    if current != value:
+                        await command("DELIF", key + ":lock", token)
+                        if time.monotonic() >= deadline:
+                            return Lookup("BYPASS")
+                        continue
+                    if value is None:
+                        return Lookup("MISS", key=key, token=token)
+                    return Lookup("STALE", value[8:], key, token)
+                if value is not None:
+                    return Lookup("STALE", value[8:])
+                if time.monotonic() >= deadline:
+                    return Lookup("BYPASS")
+                await asyncio.sleep(pause)
+                pause = min(0.1, pause * 2)
+        except Exception:
+            return Lookup("BYPASS")
+
+    async def finish(self, slot, policy, data=None):
+        if not slot.token:
+            return
+        lock = slot.key + ":lock"
+        try:
+            if data is None or len(data) > 1024 * 1024 - 1024:
+                await self.broker.command("DELIF", lock, slot.token)
+            else:
+                fresh_until = time.time_ns() + policy.ttl * 1_000_000
+                await self.broker.command("SETIF", lock, slot.token, slot.key,
+                                          fresh_until.to_bytes(8, "big") + data,
+                                          "TTL", f"{policy.ttl + policy.stale}ms")
+        except Exception:
+            # The lease itself expires if the broker cannot be reached.
+            pass
+
+    def memoize(self, ttl="1m", *, tag=None):
+        """For pure async functions accepting and returning JSON data."""
+        def decorate(fn):
+            if not inspect.iscoroutinefunction(fn):
+                raise TypeError("memoize requires an async function")
+            name = f"{fn.__module__}.{fn.__qualname__}"
+            policy = Policy.create(ttl, None, tag or name)
+
+            @wraps(fn)
+            async def wrapped(*args, **kwargs):
+                slot = await self.lookup(policy, ["fn", name, args, sorted(kwargs.items())])
+                if slot.value is not None:
+                    try:
+                        return json.loads(slot.value)
+                    except ValueError:
+                        pass
+                data = None
+                try:
+                    result = await fn(*args, **kwargs)
+                    if slot.token:
+                        try:
+                            data = json.dumps(result, allow_nan=False).encode()
+                        except (TypeError, ValueError):
+                            pass
+                    return result
+                finally:
+                    await self.finish(slot, policy, data)
+            return wrapped
+        return decorate

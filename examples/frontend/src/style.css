@@ -1,0 +1,44 @@
+@import "tailwindcss";
+@plugin "daisyui" {
+  themes: light --default;
+}
+
+:root[data-theme="light"] {
+  --color-primary: #ffb829;
+  --color-primary-content: #202321;
+  --color-base-content: #202321;
+  --radius-field: 7px;
+  background: #f5f5f1;
+  font-family: system-ui, sans-serif;
+  overflow-wrap: anywhere;
+}
+
+.wrap {
+  width: min(880px, 92%);
+  margin-inline: auto;
+}
+
+.panel {
+  background: white;
+  border: 1px solid #dedfdb;
+  border-radius: 12px;
+  box-shadow: 0 2px 4px #10203906;
+}
+
+dl { padding-block: 1rem }
+dl div { padding: .5rem 1.25rem }
+dl div:last-child { border-left: 1px solid #dedfdb }
+@media (min-width: 40rem) {
+  dl div + div { border-left: 1px solid #dedfdb }
+}
+dt {
+  color: #606663;
+  font: 600 .8rem/1.5 ui-monospace, monospace;
+}
+dd {
+  font-size: clamp(1.25rem, 4vw, 1.875rem);
+  font-weight: 650;
+  letter-spacing: -.04em;
+  font-variant-numeric: tabular-nums;
+}
+dd small { color: #606663; font-size: .9rem; letter-spacing: normal }
