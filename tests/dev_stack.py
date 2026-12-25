@@ -5,11 +5,12 @@ import io
 import os
 import re
 import runpy
+import signal
 import socket
 import sys
 from contextlib import asynccontextmanager, redirect_stderr
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import httpx
 
@@ -86,8 +87,28 @@ def verify_cold_start():
             assert all(f"{name} on" not in log.getvalue() for name in services if name != slow)
 
 
+def verify_shutdown_race():
+    # Darwin may deny the signal-0 probe as the last group member exits.
+    child = Mock(pid=123)
+    child.wait.return_value = 0
+    with patch.object(dev.sys, "platform", "darwin"), \
+            patch.object(dev.os, "killpg", side_effect=[None, PermissionError("group gone")]):
+        dev._Supervisor._close_posix(child)
+    child.wait.assert_called_once()
+
+    # An actual failure to send SIGTERM must not be mistaken for successful cleanup.
+    with patch.object(dev.os, "killpg", side_effect=PermissionError("live child")) as send:
+        try:
+            dev._Supervisor._close_posix(child)
+        except PermissionError:
+            send.assert_called_once_with(child.pid, signal.SIGTERM)
+        else:
+            raise AssertionError("SIGTERM permission error was suppressed")
+
+
 async def verify():
     verify_cold_start()
+    verify_shutdown_race()
     # Binding an IPv4 loopback listener must not depend on a working resolver.
     dashboard = runpy.run_path(str(ROOT / "dashboard/server.py"))
     with patch("socket.getfqdn", side_effect=AssertionError("unexpected reverse DNS")):

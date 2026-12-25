@@ -118,7 +118,9 @@ class _Supervisor:
             kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
         else:
             kwargs["start_new_session"] = True
-        child = subprocess.Popen(command, **kwargs)
+        # A supervisor control pipe may already have a blocking reader on Windows.
+        # None of the managed services are interactive.
+        child = subprocess.Popen(command, stdin=subprocess.DEVNULL, **kwargs)
         self.children[name] = child
         return child
 
@@ -179,17 +181,23 @@ class _Supervisor:
     def close(self):
         # Stop app workers before the broker so lifespan shutdown can use it.
         # The group may still exist after a reload/worker supervisor exits.
-        for child in reversed(self.children.values()):
-            if child is self.children.get("broker") and child.poll() is not None:
-                child.stdout.close()
-                continue
-            if os.name == "nt":
-                self._close_windows(child)
-            else:
-                self._close_posix(child)
-            child.wait()
-            if child.stdout:
-                child.stdout.close()
+        errors = []
+        for name, child in reversed(self.children.items()):
+            try:
+                if name == "broker" and child.poll() is not None:
+                    continue
+                if os.name == "nt":
+                    self._close_windows(child)
+                else:
+                    self._close_posix(child)
+                child.wait(timeout=5)
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                errors.append(f"{name} (pid {child.pid}): {exc}")
+            finally:
+                if child.stdout and child.poll() is not None:
+                    child.stdout.close()
+        if errors:
+            raise RuntimeError("Shutdown failed: " + "; ".join(errors))
 
     @staticmethod
     def _close_windows(child):
@@ -216,9 +224,20 @@ class _Supervisor:
         try:
             os.killpg(child.pid, signal.SIGTERM)
             deadline = time.monotonic() + 5
+            try:
+                child.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                os.killpg(child.pid, signal.SIGKILL)
+                return
+            # Only probe for leftover workers after reaping the leader. Darwin
+            # may return EPERM instead of ESRCH for a disappearing group.
             while time.monotonic() < deadline:
-                child.poll()
-                os.killpg(child.pid, 0)
+                try:
+                    os.killpg(child.pid, 0)
+                except PermissionError:
+                    if sys.platform == "darwin":
+                        return
+                    raise
                 time.sleep(0.05)
             os.killpg(child.pid, signal.SIGKILL)
         except ProcessLookupError:

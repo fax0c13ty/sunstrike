@@ -11,9 +11,12 @@ from urllib.request import urlopen
 
 
 APP = """import faulthandler
+import os
+import stat
 import sys
 
 print("Smoke app: importing FastAPI and Sunstrike", file=sys.stderr, flush=True)
+assert not stat.S_ISFIFO(os.fstat(0).st_mode), "app inherited supervisor control pipe"
 faulthandler.dump_traceback_later(8)
 from fastapi import FastAPI
 from sunstrike import Sunstrike
@@ -99,7 +102,7 @@ sys.exit(main())
                 process.terminate()
         process.stdin.close()
         await asyncio.wait_for(process.wait(), 20)
-    assert process.returncode == 0
+    assert process.returncode == 0, f"{mode} shutdown failed: exit {process.returncode}"
 
 
 async def main():
