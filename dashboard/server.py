@@ -8,6 +8,7 @@ import sys
 from contextlib import closing
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from socketserver import TCPServer
 
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT.parent / "sdk" / "python"))
@@ -104,6 +105,14 @@ def execute(client, path, data):
     return {"id": command("QPUSH", name, data["payload"], *options)}
 
 
+class DashboardServer(ThreadingHTTPServer):
+    def server_bind(self):
+        # HTTPServer normally does a blocking reverse lookup before listen().
+        # Studio only binds a numeric loopback address and never needs its FQDN.
+        TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address
+
+
 class Dashboard(BaseHTTPRequestHandler):
     timeout = 10
 
@@ -175,9 +184,9 @@ def main():
     args = parser.parse_args()
     if not all(1 <= port <= 65535 for port in (args.port, args.broker_port)):
         parser.error("Ports must be in the range 1–65535.")
-    with ThreadingHTTPServer(("127.0.0.1", args.port), Dashboard) as server:
+    with DashboardServer(("127.0.0.1", args.port), Dashboard) as server:
         server.broker_port = args.broker_port
-        print(f"Dashboard: http://127.0.0.1:{args.port} → broker 127.0.0.1:{args.broker_port}", flush=True)
+        print(f"Dashboard: http://127.0.0.1:{args.port} -> broker 127.0.0.1:{args.broker_port}", flush=True)
         try:
             server.serve_forever()
         except KeyboardInterrupt:

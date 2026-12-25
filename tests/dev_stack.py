@@ -1,13 +1,19 @@
 """Exercise the actual dev supervisor, two Uvicorn workers and Studio."""
 
 import asyncio
+import io
 import os
 import re
+import runpy
+import socket
 import sys
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, redirect_stderr
 from pathlib import Path
+from unittest.mock import patch
 
 import httpx
+
+from sunstrike import dev
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -23,12 +29,12 @@ async def stack(mode="dev", app="examples.api:app", *, options=(), cwd=ROOT / "b
     ready = asyncio.Event()
     addresses = {}
     expected = {"App", "Dashboard", "socket"}
-    if mode == "dev" and "--frontend" in options:
+    if mode == "dev" and ("--frontend" in options or "--frontend-port" in options):
         expected.add("Frontend")
 
     async def logs():
         async for raw in process.stdout:
-            line = raw.decode().strip()
+            line = raw.decode(errors="replace").strip()
             if match := re.fullmatch(r"(Dashboard|App|Frontend): (http://127.0.0.1:\d+)", line):
                 addresses[match[1]] = match[2]
             if match := re.search(r"Unix socket: (.+)\)", line):
@@ -41,8 +47,10 @@ async def stack(mode="dev", app="examples.api:app", *, options=(), cwd=ROOT / "b
 
     reader = asyncio.create_task(logs())
     try:
-        await asyncio.wait_for(ready.wait(), 15)
-        assert expected <= addresses.keys(), f"{mode} exited before startup"
+        # Must outlast broker startup, HTTP readiness and cleanup on failure.
+        await asyncio.wait_for(ready.wait(), 70)
+        missing = expected - addresses.keys()
+        assert not missing, f"{mode} exited before startup; missing: {sorted(missing)}"
         yield addresses
     finally:
         if process.returncode is None:
@@ -59,8 +67,35 @@ async def stack(mode="dev", app="examples.api:app", *, options=(), cwd=ROOT / "b
         raise AssertionError(f"{name} still running after shutdown")
 
 
+def verify_cold_start():
+    # Real TCP probes, simulated elapsed time: either child can be slow in CI.
+    for slow in ("App", "Dashboard"):
+        with socket.socket() as app, socket.socket() as studio, patch.object(dev, "time") as clock:
+            services = {"App": app, "Dashboard": studio}
+            for name, listener in services.items():
+                listener.bind(("127.0.0.1", 0))
+                if name != slow:
+                    listener.listen()
+            ports = {name: s.getsockname()[1] for name, s in services.items()}
+            clock.monotonic.side_effect = [0, 11, 12]
+            clock.sleep.side_effect = lambda _: services[slow].listen()
+            log = io.StringIO()
+            with redirect_stderr(log):
+                dev._Supervisor().wait_http(ports, timeout=dev.STARTUP_TIMEOUT)
+            assert f"{slow} on 127.0.0.1:{ports[slow]}" in log.getvalue()
+            assert all(f"{name} on" not in log.getvalue() for name in services if name != slow)
+
+
 async def verify():
-    async with stack(options=("--workers", "2")) as addresses:
+    verify_cold_start()
+    # Binding an IPv4 loopback listener must not depend on a working resolver.
+    dashboard = runpy.run_path(str(ROOT / "dashboard/server.py"))
+    with patch("socket.getfqdn", side_effect=AssertionError("unexpected reverse DNS")):
+        with dashboard["DashboardServer"](("127.0.0.1", 0), dashboard["Dashboard"]) as server:
+            assert server.server_port == server.server_address[1] != 0
+
+    # Redirected Windows consoles can have a legacy encoding even on modern Python.
+    async with stack(options=("--workers", "2"), env={"PYTHONIOENCODING": "cp1252"}) as addresses:
         async with httpx.AsyncClient(base_url=addresses["App"], timeout=5, trust_env=False) as api:
             workers = set()
             for _ in range(10):

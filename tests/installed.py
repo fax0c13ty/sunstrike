@@ -10,7 +10,12 @@ import tempfile
 from urllib.request import urlopen
 
 
-APP = """from fastapi import FastAPI
+APP = """import faulthandler
+import sys
+
+print("Smoke app: importing FastAPI and Sunstrike", file=sys.stderr, flush=True)
+faulthandler.dump_traceback_later(8)
+from fastapi import FastAPI
 from sunstrike import Sunstrike
 
 api = FastAPI()
@@ -21,6 +26,9 @@ sun = Sunstrike(api)
 async def count(phase: str):
     await sun.set("ready", "yes", "1m")
     return await sun.incr("visits")
+
+faulthandler.cancel_dump_traceback_later()
+print("Smoke app: routes registered", file=sys.stderr, flush=True)
 """
 
 
@@ -30,6 +38,9 @@ async def run(root, mode):
     env = {key: os.environ[key] for key in ("HOME", "SYSTEMROOT", "TEMP", "TMP", "USERPROFILE")
            if key in os.environ}
     env["PATH"] = str(scripts)
+    if windows:
+        env["PATH"] += os.pathsep + str(Path(os.environ["SYSTEMROOT"]) / "System32")
+        env["PYTHONIOENCODING"] = "cp1252"
     command = [scripts / "sunstrike"]
     if windows:
         # CI may lack a shared console. Trigger SIGINT inside the supervisor
@@ -47,17 +58,21 @@ sys.exit(main())
         *command, mode, "--port", "0", "--dashboard-port", "0", "--broker-port", "0",
         "--data-dir", "data", cwd=root, env=env,
         stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE)
+    addresses = {}
     try:
-        while line := await asyncio.wait_for(process.stdout.readline(), 15):
+        # Let the CLI report its own startup deadline before the test watchdog.
+        while line := await asyncio.wait_for(process.stdout.readline(), 60):
+            print(line.decode(errors="replace").rstrip(), flush=True)
             if match := re.match(rb"Broker: 127.0.0.1:(\d+)", line):
-                port = match[1].decode()
-            if line.startswith(b"App: "):
-                url = line.decode().split()[1]
-            if re.fullmatch(rb"Dashboard: http://127\.0\.0\.1:\d+\s*", line):
-                studio = line.decode().split()[1]
+                addresses["Broker"] = match[1].decode()
+            if match := re.fullmatch(rb"(Dashboard|App): (http://127\.0\.0\.1:\d+)\s*", line):
+                addresses[match[1].decode()] = match[2].decode()
+            if len(addresses) == 3:
                 break
         else:
-            raise RuntimeError(f"{mode} failed at startup")
+            missing = {"App", "Dashboard", "Broker"} - addresses.keys()
+            raise RuntimeError(f"{mode} exited with status {await process.wait()}; missing: {sorted(missing)}")
+        port, url, studio = addresses["Broker"], addresses["App"], addresses["Dashboard"]
         client = scripts / ("sunstrike-cli.exe" if windows else "sunstrike-cli")
         if mode == "serve":
             restored = subprocess.check_output([client, "--port", port, "GET", "ready"],

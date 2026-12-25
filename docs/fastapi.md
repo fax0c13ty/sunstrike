@@ -38,6 +38,11 @@ the supervisor keeps the app running without caching; restart the stack to
 restore service. Queue and storage calls still report connection errors.
 `--workers` counts HTTP processes, not background job consumers.
 
+Once the broker starts, `dev` and `serve` wait up to 30 seconds for the
+HTTP listeners. If a cold start takes longer, use `--startup-timeout 60`.
+The CLI reports pending addresses and connection errors after five seconds.
+A child that exits during startup still fails the command immediately.
+
 ## Fullstack mode
 
 Run from the directory where Python can import your application. The following

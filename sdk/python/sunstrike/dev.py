@@ -22,6 +22,7 @@ if os.name == "nt":
 
 
 HOST = "127.0.0.1"
+STARTUP_TIMEOUT = 30
 PACKAGE = Path(__file__).resolve().parent
 EXE = ".exe" if os.name == "nt" else ""
 
@@ -148,18 +149,32 @@ class _Supervisor:
             print(line.decode(errors="replace"), flush=True)
         raise RuntimeError("timed out waiting for broker READY")
 
-    def wait_http(self, endpoints):
-        deadline = time.monotonic() + 10
-        for name, port in endpoints.items():
-            while True:
-                self.check()
+    def wait_http(self, endpoints, timeout):
+        pending = endpoints.copy()
+        started = time.monotonic()
+        next_report = 5
+        errors = {}
+        while pending:
+            self.check()
+            for name, port in list(pending.items()):
                 try:
-                    with socket.create_connection((HOST, port), timeout=0.1):
-                        break
-                except OSError:
-                    if time.monotonic() >= deadline:
-                        raise RuntimeError(f"{name} did not start on {HOST}:{port}") from None
-                    time.sleep(0.05)
+                    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+                        probe.settimeout(0.1)
+                        probe.connect((HOST, port))
+                    del pending[name]
+                except OSError as exc:
+                    errors[name] = str(exc)
+            elapsed = time.monotonic() - started
+            if pending and (elapsed >= timeout or elapsed >= next_report):
+                self.check()
+                details = "; ".join(f"{name} on {HOST}:{port}: {errors[name]}"
+                                    for name, port in pending.items())
+                if elapsed >= timeout:
+                    raise RuntimeError(f"Startup timed out after {elapsed:.1f}s: {details}")
+                print(f"Still waiting after {elapsed:.1f}s: {details}", file=sys.stderr, flush=True)
+                next_report += 10
+            if pending:
+                time.sleep(0.05)
 
     def close(self):
         # Stop app workers before the broker so lifespan shutdown can use it.
@@ -213,8 +228,8 @@ class _Supervisor:
 def _http_port(port, option):
     # Reject an occupied port before a readiness probe can hit another server.
     with socket.socket() as sock:
-        option = socket.SO_EXCLUSIVEADDRUSE if os.name == "nt" else socket.SO_REUSEADDR
-        sock.setsockopt(socket.SOL_SOCKET, option, 1)
+        reuse = socket.SO_EXCLUSIVEADDRUSE if os.name == "nt" else socket.SO_REUSEADDR
+        sock.setsockopt(socket.SOL_SOCKET, reuse, 1)
         try:
             sock.bind((HOST, port))
         except OSError as exc:
@@ -321,7 +336,7 @@ def _run(args, supervisor, directory):
         supervisor.start("vite", ["node", Path(__file__).with_name("vite.mjs"),
                          str(endpoints["Frontend"]), str(endpoints["App"]), args.api_prefix],
                          cwd=frontend)
-    supervisor.wait_http(endpoints)
+    supervisor.wait_http(endpoints, args.startup_timeout)
     supervisor.check()
     supervisor.ready = True
     for name, number in endpoints.items():
@@ -352,6 +367,8 @@ def main(argv=None):
         command.add_argument("--broker-port", type=int, default=6380)
         command.add_argument("--dashboard-port", type=int, default=8080)
         command.add_argument("--workers", type=int, default=1)
+        command.add_argument("--startup-timeout", type=int, default=STARTUP_TIMEOUT, metavar="SECONDS",
+                             help="HTTP startup timeout after broker readiness (default: %(default)s)")
         command.add_argument("--no-dashboard", action="store_true")
         command.add_argument("--data-dir")
         command.add_argument("--max-bytes", type=int)
@@ -376,6 +393,8 @@ def main(argv=None):
         command.error("ports must be in the range 0–65535")
     if args.workers < 1 or (args.reload and args.workers != 1):
         command.error("--workers must be positive and must be 1 with --reload")
+    if args.startup_timeout < 1:
+        command.error("--startup-timeout must be positive")
     if args.max_bytes is not None and args.max_bytes < 0:
         command.error("--max-bytes must be nonnegative")
 
