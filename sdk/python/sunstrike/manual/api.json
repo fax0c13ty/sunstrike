@@ -1,0 +1,245 @@
+{
+  "version": "1.3.0",
+  "signatures": {
+    "Sunstrike": {
+      "signature": "(app: FastAPI, *, profile: Literal['hackathon', 'development']='hackathon', namespace: str | None=None, broker: AsyncBroker | None=None, monitor: bool=True, wait: float=2.0, lease: str='15s')",
+      "async": false,
+      "summary": ""
+    },
+    "Sunstrike.get": {
+      "signature": "(key: str) -> str | None",
+      "async": true,
+      "summary": "Return the UTF-8 value or None if the key is missing."
+    },
+    "Sunstrike.set": {
+      "signature": "(key: str, value: str, ttl: str | None=None, *, nx: bool=False) -> bool",
+      "async": true,
+      "summary": "Store a value, returning False if nx prevents an overwrite."
+    },
+    "Sunstrike.delete": {
+      "signature": "(key: str) -> int",
+      "async": true,
+      "summary": "Delete the key and return 1 if it existed, otherwise 0."
+    },
+    "Sunstrike.incr": {
+      "signature": "(key: str, amount: int=1) -> int",
+      "async": true,
+      "summary": "Add to a counter and return its new value, starting from zero."
+    },
+    "Sunstrike.expire": {
+      "signature": "(key: str, ttl: str | int) -> int",
+      "async": true,
+      "summary": "Set expiry as a duration or integer seconds and return 0 if absent."
+    },
+    "Sunstrike.enqueue": {
+      "signature": "(queue: str, payload: _Payload, delay: str | None=None) -> int",
+      "async": true,
+      "summary": "Queue a JSON-encoded payload and return the job ID."
+    },
+    "Sunstrike.publish": {
+      "signature": "(channel: str, message: str) -> int",
+      "async": true,
+      "summary": "Publish to a literal channel and count subscribers accepting delivery."
+    },
+    "Sunstrike.cache": {
+      "signature": "(ttl: str='1m', *, stale: str | None=None, tag: str | None=None) -> Callable[[_Endpoint], _Endpoint]",
+      "async": false,
+      "summary": "Cache public, side-effect-free GET responses. Place below @app.get."
+    },
+    "Sunstrike.static": {
+      "signature": "(path: str, *, directory: str | PathLike[str], cache_ttl: str | int | None=None, compress: bool=True) -> None",
+      "async": false,
+      "summary": "Mount a public directory with optional compression and browser caching."
+    },
+    "Sunstrike.memoize": {
+      "signature": "(ttl: str='1m', *, tag: str | None=None) -> Callable[[_AsyncFunction], _AsyncFunction]",
+      "async": false,
+      "summary": "Cache a pure async function with JSON-native arguments and results."
+    },
+    "Sunstrike.invalidate": {
+      "signature": "(tag: str) -> None",
+      "async": true,
+      "summary": "Rotate the tag so concurrent older computations cannot repopulate it."
+    },
+    "AsyncBroker": {
+      "signature": "(*, host: str='127.0.0.1', port: int | None=None, socket_path: str | bytes | os.PathLike[str] | None=None, timeout: float=0.5, pool_size: int=8, namespace: str='')",
+      "async": false,
+      "summary": ""
+    },
+    "AsyncBroker.close": {
+      "signature": "() -> None",
+      "async": true,
+      "summary": "Close idle and active connections and reject further requests."
+    },
+    "AsyncBroker.command": {
+      "signature": "(*args: bytes | str | int) -> bytes | int | None | list",
+      "async": true,
+      "summary": "Send one unprefixed command. The timeout includes waiting for a slot."
+    },
+    "AsyncBroker.get": {
+      "signature": "(key: str) -> str | None",
+      "async": true,
+      "summary": "Return the UTF-8 value or None if the key is missing."
+    },
+    "AsyncBroker.set": {
+      "signature": "(key: str, value: str, ttl: str | None=None, nx: bool=False) -> bool",
+      "async": true,
+      "summary": "Store a value, returning False if nx prevents an overwrite."
+    },
+    "AsyncBroker.delete": {
+      "signature": "(key: str) -> int",
+      "async": true,
+      "summary": "Delete the key and return 1 if it existed, otherwise 0."
+    },
+    "AsyncBroker.pttl": {
+      "signature": "(key: str) -> int",
+      "async": true,
+      "summary": "Return milliseconds left, -1 for no expiry or -2 for a missing key."
+    },
+    "AsyncBroker.incr": {
+      "signature": "(key: str, amount: int=1) -> int",
+      "async": true,
+      "summary": "Add to a counter and return its new value, starting from zero."
+    },
+    "AsyncBroker.expire": {
+      "signature": "(key: str, ttl: str | int) -> int",
+      "async": true,
+      "summary": "Set a duration such as '500ms' or an integer number of seconds."
+    },
+    "AsyncBroker.push": {
+      "signature": "(queue: str, payload: str, delay: str | None=None) -> int",
+      "async": true,
+      "summary": "Queue a string with an optional delay and return the job ID."
+    },
+    "AsyncBroker.take": {
+      "signature": "(queue: str, lease: str | None=None) -> Job | None",
+      "async": true,
+      "summary": "Lease a ready job or return None immediately."
+    },
+    "AsyncBroker.ack": {
+      "signature": "(queue: str, receipt: int) -> int",
+      "async": true,
+      "summary": "Acknowledge a delivery and return 1 for a live receipt, otherwise 0."
+    },
+    "AsyncBroker.depth": {
+      "signature": "(queue: str) -> int",
+      "async": true,
+      "summary": "Count ready, delayed and leased jobs."
+    },
+    "AsyncBroker.enqueue": {
+      "signature": "(queue: str, payload: _Payload, delay: str | None=None) -> int",
+      "async": true,
+      "summary": "Queue a JSON-encoded payload and return the job ID."
+    },
+    "AsyncBroker.publish": {
+      "signature": "(channel: str, message: str) -> int",
+      "async": true,
+      "summary": "Publish to a literal channel and count subscribers accepting delivery."
+    },
+    "Broker": {
+      "signature": "(host: str='127.0.0.1', port: int=6380, *, namespace: str='', timeout: float | None=None)",
+      "async": false,
+      "summary": ""
+    },
+    "Broker.close": {
+      "signature": "() -> None",
+      "async": false,
+      "summary": "Close the command connection without closing subscriptions."
+    },
+    "Broker.command": {
+      "signature": "(*args: str) -> str | int | None | list",
+      "async": false,
+      "summary": "Send a raw, single-reply command. Names are not prefixed."
+    },
+    "Broker.get": {
+      "signature": "(key: str) -> str | None",
+      "async": false,
+      "summary": "Return the UTF-8 value or None if the key is missing."
+    },
+    "Broker.set": {
+      "signature": "(key: str, value: str, ttl: str | None=None, nx: bool=False) -> bool",
+      "async": false,
+      "summary": "Store a value, returning False if nx prevents an overwrite."
+    },
+    "Broker.delete": {
+      "signature": "(key: str) -> int",
+      "async": false,
+      "summary": "Delete the key and return 1 if it existed, otherwise 0."
+    },
+    "Broker.pttl": {
+      "signature": "(key: str) -> int",
+      "async": false,
+      "summary": "Return milliseconds left, -1 for no expiry or -2 for a missing key."
+    },
+    "Broker.push": {
+      "signature": "(queue: str, payload: str, delay: str | None=None) -> int",
+      "async": false,
+      "summary": "Queue a string with an optional delay and return the job ID."
+    },
+    "Broker.take": {
+      "signature": "(queue: str, lease: str | None=None) -> Job | None",
+      "async": false,
+      "summary": "Lease a ready job or return None immediately."
+    },
+    "Broker.ack": {
+      "signature": "(queue: str, receipt: int) -> int",
+      "async": false,
+      "summary": "Acknowledge a delivery and return 1 for a live receipt, otherwise 0."
+    },
+    "Broker.depth": {
+      "signature": "(queue: str) -> int",
+      "async": false,
+      "summary": "Count ready, delayed and leased jobs."
+    },
+    "Broker.publish": {
+      "signature": "(channel: str, message: str) -> int",
+      "async": false,
+      "summary": "Publish to a literal channel and count subscribers accepting delivery."
+    },
+    "Broker.subscribe": {
+      "signature": "(channel: str) -> Subscription",
+      "async": false,
+      "summary": "Stream [message, channel, payload] events for a literal channel."
+    },
+    "Broker.watch": {
+      "signature": "(prefix: str='') -> Subscription",
+      "async": false,
+      "summary": "Stream [change, key, action] events matching the namespaced prefix."
+    },
+    "Broker.enqueue": {
+      "signature": "(queue: str, payload: _Payload, delay: str | None=None) -> int",
+      "async": false,
+      "summary": "Queue a JSON-encoded payload and return the job ID."
+    },
+    "Broker.task": {
+      "signature": "(queue: str) -> Callable[[_Handler], _Handler]",
+      "async": false,
+      "summary": "Register a synchronous handler for decoded JSON jobs on this queue."
+    },
+    "Broker.worker": {
+      "signature": "(queue: str, *, once: bool=False, lease: str='30s', poll_interval: float=0.1) -> bool",
+      "async": false,
+      "summary": "Run until interrupted, acknowledging jobs after the handler succeeds."
+    },
+    "Subscription.close": {
+      "signature": "() -> None",
+      "async": false,
+      "summary": "Stop reading events and disconnect."
+    },
+    "Assets": {
+      "signature": "(directory: str | os.PathLike[str], *, cache_ttl: str | int='7d', compress: bool=True)",
+      "async": false,
+      "summary": ""
+    },
+    "Assets.get_response": {
+      "signature": "(path: str, scope: Scope) -> Response",
+      "async": true,
+      "summary": "Serve the negotiated representation with cache headers and validators."
+    },
+    "attach_frontend": {
+      "signature": "(app: FastAPI, directory: str, api_prefix: str='/api') -> None",
+      "async": false,
+      "summary": "Attach dist files and an HTML navigation fallback to an existing app."
+    }
+  }
+}

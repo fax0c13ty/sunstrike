@@ -1,0 +1,28 @@
+# Sunstrike 1.3.0
+
+> Local FastAPI infrastructure for trusted environments. Use the team's private wheel.
+
+Only cache public read-only GETs. Run queue consumers separately. Jobs may repeat.
+No built-in authentication, TLS or replication. Check the installed API with `sunstrike docs --json`.
+
+## Reference
+
+- [First request and worker](start.md): `sunstrike docs start`
+- [CLI, discovery and configuration](cli.md): `sunstrike docs cli`
+- [FastAPI integration](fastapi.md): `sunstrike docs fastapi`
+- [Shared response and function caching](cache.md): `sunstrike docs cache`
+- [Python storage and raw commands](storage.md): `sunstrike docs storage`
+- [Python queues, leases and tasks](queues.md): `sunstrike docs queues`
+- [Python channel messages and key changes](events.md): `sunstrike docs events`
+- [Static assets](assets.md): `sunstrike docs assets`
+- [HTTP monitoring and broker metrics](monitoring.md): `sunstrike docs monitoring`
+- [Sunstrike recipes](recipes.md): `sunstrike docs recipes`
+- [Troubleshooting Sunstrike](troubleshooting.md): `sunstrike docs troubleshooting`
+- [Command reference](commands.md): `sunstrike docs commands`
+- [TypeScript client for Node.js](typescript.md): `sunstrike docs typescript`
+- [Embedded C++ broker](cpp.md): `sunstrike docs cpp`
+- [Python API signatures](api.md): `sunstrike docs api`
+
+## Agent integration
+
+- [Sunstrike skill](SKILL.md)

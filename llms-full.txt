@@ -1,0 +1,1189 @@
+# Sunstrike 1.3.0
+
+# First request and worker
+
+Sunstrike is local infrastructure for FastAPI, not a replacement for the
+application, its database or its authentication. The full private wheel
+contains a native C++ broker, CLI, Python SDK, Studio and Vite launcher.
+Install the approved wheel matching your machine in a Python 3.10+ virtual
+environment. Use the exact file path, not a package name on PyPI. Installation
+may fetch Python dependencies. The manual itself needs no network access.
+
+## A small project
+
+In a new directory create `main.py`:
+
+```python
+from fastapi import FastAPI
+from sunstrike import Sunstrike
+
+app = FastAPI()
+sun = Sunstrike(app, namespace="posters-v1")
+
+@app.get("/api/templates")
+@sun.cache("5m", tag="templates")
+async def templates() -> list[str]:
+    return ["portrait", "landscape"]
+
+@app.post("/api/render/{poster_id}", status_code=202)
+async def render(poster_id: int) -> dict[str, int]:
+    job_id = await sun.enqueue("posters/render", {"id": poster_id})
+    return {"job_id": job_id}
+```
+
+Run `sunstrike dev` in that directory. In another terminal:
+
+```sh
+curl -i http://127.0.0.1:8000/api/templates
+curl -i http://127.0.0.1:8000/api/templates
+curl -X POST http://127.0.0.1:8000/api/render/42
+```
+
+On a fresh broker expect `X-Sunstrike-Cache: MISS`, then `HIT`, and a job
+ID from the POST. The response does not mean work has finished. Open Studio
+at http://127.0.0.1:8080 to check the queue or inspect `/docs` on the API
+for FastAPI's OpenAPI UI. Only cache public, side-effect-free GETs.
+
+Run this separate `worker.py` in the same Python environment:
+
+```python
+from sunstrike import Broker
+
+with Broker(timeout=5) as broker:
+    @broker.task("posters/render")
+    def render(job):
+        broker.set(f"posters/{job['id']}", "ready", ttl="5m")
+
+    broker.worker("posters/render", once=True)
+```
+
+It polls once. `sunstrike-cli GET posters/42` should now print `ready`.
+Omit `once=True` to keep polling. The handler is synchronous and must
+tolerate redelivery. The app namespace scopes cache entries, not this queue.
+Use the same broker port and queue prefix on both sides.
+
+## Boundaries
+
+- One trusted machine, one broker. No TLS, authentication, replication,
+  transparent failover or cross-host coordination. Do not expose Studio or
+  the broker publicly. Key prefixes are not access control.
+- The API can bypass an unavailable response cache. Direct reads, writes,
+  invalidations and queue operations can fail; decide how the app handles
+  them. Stopping the default broker discards its data.
+- `sunstrike dev` supervises HTTP services, not custom job handlers or
+  PostgreSQL. Stop with Ctrl+C. Use `sunstrike docs cli` for persistence,
+  frontend discovery and port overrides.
+- For coding assistants, read `sunstrike docs --json` first, then request
+  a topic. Use `sunstrike docs api` to check names, defaults and awaits.
+  The Node and C++ SDKs are separate source integrations, not Python imports.
+
+---
+
+# CLI, discovery and configuration
+
+The Python `sunstrike` executable manages a local stack. The native server
+of the same name in a CMake build accepts broker flags, not subcommands.
+`sunstrike-cli` is the separate client in the full wheel. If PATH is
+ambiguous use `python -m sunstrike.dev` in the selected environment.
+
+```sh
+sunstrike dev
+sunstrike dev --reload --no-frontend
+sunstrike dev app.main:app --app-dir backend --frontend web --workers 2
+npm --prefix web run build
+sunstrike serve app.main:app --app-dir backend --frontend web/dist
+```
+
+Stop a running stack before starting another on its ports. `dev` starts
+Uvicorn, the broker, Studio and optionally project-local Vite. `serve`
+mounts a built public SPA through FastAPI. Node is needed for Vite or a
+frontend build, not for serving dist. Neither command deploys a public site.
+
+## Discovery
+
+Without a positional `module:attribute`, Sunstrike reads
+`[tool.fastapi].entrypoint` in the current `pyproject.toml`, then if unset
+looks under `.`, `backend`, `src` and `backend/src` for `main.py`, `app.py`,
+`app/main.py`, `api.py` or `api/main.py`. It parses top-level assignments
+without importing the project. It recognises conventional FastAPI instances
+and `app = create_app()`, not arbitrary factories or re-exports. Multiple
+matches require an explicit choice. The repository demo is a fallback.
+
+Frontend discovery only runs with no positional app. It checks `frontend`,
+`web`, `client` and the current directory for a package.json declaring
+Vite in dependencies or devDependencies. In `serve` it uses that project's
+`dist`. Specify both app and frontend when overriding detection.
+
+## Options
+
+| Option | Meaning |
+| --- | --- |
+| `--app-dir DIR` | Import root for an explicit app, not a change of working directory. |
+| `--port N` | FastAPI on 127.0.0.1:8000 by default. |
+| `--broker-port N` | Loopback TCP, default 6380. |
+| `--dashboard-port N`, `--no-dashboard` | Studio on 8080 or disabled. |
+| `--workers N` | Positive Uvicorn process count, default 1. Not queue workers. |
+| `--startup-timeout SECONDS` | Positive integer, default 30, for HTTP listeners after broker startup. Not a business health check. |
+| `--binary PATH` | Native broker executable. Overrides `SUNSTRIKE_BINARY`. |
+| `--data-dir DIR` | Dedicated persistence directory, one process at a time. Off by default. |
+| `--max-bytes N` | Logical budget, 0 for unlimited. LRU can evict KV, not queued jobs. Not an RSS cap. |
+| `--frontend DIR` | Vite project in dev, built public directory with index.html in serve. |
+| `--api-prefix PATH` | Default `/api`. Vite proxy boundary or SPA fallback exclusion. Requires a frontend. Does not rename routes. |
+| `--reload` | Dev only. One HTTP worker, Python reload. |
+| `--no-frontend` | Dev only. Disable Vite; incompatible with `--frontend`. |
+| `--frontend-port N` | Dev only. Vite port, default 5173. |
+
+Use distinct ports or `0` for automatic allocation; read the printed addresses.
+FastAPI workers get `SUNSTRIKE_PORT` and, on Unix, a private temporary
+`SUNSTRIKE_SOCKET` preferred by AsyncBroker. External workers must be told
+the actual TCP port. `SUNSTRIKE_DASHBOARD` overrides the Studio server script.
+The launcher sets `SUNSTRIKE_ASGI_APP`, `SUNSTRIKE_DIST` and
+`SUNSTRIKE_API_PREFIX` internally for serve. Only use trusted project code,
+executables and frontend builds.
+
+```sh
+sunstrike-cli --port 6380 PING
+sunstrike-cli STATS
+sunstrike-cli HELP
+```
+
+No arguments opens an interactive session. `sunstrike docs commands` covers
+wire replies, persistence, memory and protocol limits.
+
+## Offline docs and project instructions
+
+`sunstrike docs` lists topics. `sunstrike docs queues` prints one topic.
+`sunstrike docs --all` gives a single Markdown manual. `--json` returns
+`name`, `version` and `topics` (slug to title). When `api` is in the
+selection, `signatures` maps qualified names to the signature, `async`
+flag and short summary. With a topic or `--all`, `content` maps slugs
+to Markdown. `--path` prints the local manual directory
+or a JSON object with `path` if combined with `--json`.
+
+From the intended project root:
+
+```sh
+sunstrike init --ai --dry-run
+sunstrike init --ai
+```
+
+The first command previews paths without creating anything. The second
+adds a marked Sunstrike section to AGENTS.md, CLAUDE.md and
+.github/copilot-instructions.md. Only edit your own instructions outside
+that section. Existing .cursor/rules/sunstrike.mdc and
+.agents/skills/sunstrike/SKILL.md are not replaced. Review the diff and
+check your tool's support for local instructions. Installation alone
+never edits your project. No agent, cloud service or MCP server is started.
+Use UTF-8 for shared instructions. If a target is a symlink or the
+Sunstrike markers are malformed, review the file before retrying.
+
+---
+
+# FastAPI integration
+
+Create one `Sunstrike` per app **before registering routes**. Save as `main.py`,
+run `sunstrike dev main:app` and request `/items/42` twice. With a fresh broker,
+expect `X-Sunstrike-Cache: MISS` then `HIT`.
+
+```python
+from fastapi import FastAPI
+from sunstrike import Sunstrike
+
+app = FastAPI()
+sun = Sunstrike(app, namespace="shop:public")
+
+@app.get("/items/{item_id}")
+@sun.cache("5m", tag="items")
+async def item(item_id: int):
+    return {"id": item_id}
+```
+
+Place `@sun.cache` below `@app.get` on direct, public, side-effect-free GET
+routes. A hit skips the handler and replays FastAPI's validated response.
+Existing routes are not retrofitted. Don't rely on caching for included
+routers, dependencies or injected request/response objects. Monitoring covers
+HTTP requests even without a decorator.
+
+## Configuration and ownership
+
+- `profile="hackathon"` gives static files a seven-day default; `"development"`
+  sets it to zero. Neither disables response caching. Other profiles and
+  repeated setup raise `ValueError`.
+- `namespace=None` uses `[app.title, app.version]` (also for falsey values).
+  Choose a distinct cache namespace per app and change it on incompatible
+  deployments. Share it across workers.
+- `wait=2.0` seconds and `lease="15s"` control concurrent misses.
+  `monitor=True` enables HTTP observations.
+- `broker=None` creates an `AsyncBroker` with eight slots and a 0.25-second
+  command timeout. It uses `SUNSTRIKE_SOCKET`, otherwise `SUNSTRIKE_PORT`
+  on loopback (default 6380). ASGI lifespan shutdown closes this client.
+  If passing `broker=`, use one async client per event loop and
+  `await broker.close()` in your own lifespan cleanup.
+
+Access the instance as `app.state.sunstrike`. Await `sun.get`, `set`, `delete`,
+`incr`, `expire`, `enqueue` or `publish` in async handlers. These delegate to
+`sun.broker` and propagate failures. Enqueuing does not start a worker.
+The cache namespace does not prefix raw keys. `AsyncBroker(namespace=...)`
+prefixes key and queue helpers, not channels or raw commands.
+
+See `sunstrike docs cache`, `sunstrike docs assets` and `sunstrike docs monitoring`.
+
+---
+
+# Shared response and function caching
+
+Use `@sun.cache` for public GET responses and `@sun.memoize` for pure async
+computations. Invalidate a shared tag **after** a successful write. This
+example keeps the write in a service function, not an open HTTP endpoint.
+
+```python
+from fastapi import FastAPI
+from sunstrike import Sunstrike
+
+app = FastAPI()
+sun = Sunstrike(app, namespace="shop:catalogue")
+
+@app.get("/price/{sku}")
+@sun.cache("5m", stale="30s", tag="prices")
+async def price(sku: str):
+    return {"cents": await sun.get(f"price:{sku}")}
+
+async def update_price(sku: str, cents: int):
+    await sun.set(f"price:{sku}", str(cents))
+    await sun.invalidate("prices")
+```
+
+Invalidation rotates a generation across workers and both decorators in this
+cache namespace. Old entries expire naturally. In-flight requests can return
+old data but cannot refill the new generation. Writes and invalidation are
+not atomic: invalidation errors propagate, so handle them separately from a
+failed write. This does not purge browser caches.
+
+## Policy and concurrency
+
+Both decorators default to `ttl="1m"` (also positional) and `tag=None`
+(module plus qualified function name). Only HTTP accepts `stale`, default
+`None`. Use positive integer strings without leading zeros followed by `ms`,
+`s`, `m`, `h` or `d`. Maximum duration and combined TTL plus stale: 365 days.
+
+`X-Sunstrike-Cache` describes the HTTP lookup:
+
+- `MISS`: a worker acquired the lease and ran the handler. This does not
+  guarantee storage. Other workers poll for `wait=2.0` seconds by default,
+  then run uncached. Choose a `Sunstrike` lease longer than the expected
+  work (default `lease="15s"`). Expiry or eviction can duplicate work.
+- `HIT`: replay the stored body and headers without calling the handler.
+- `STALE`: after TTL, serve old bytes during the extra window. The lease
+  owner refreshes after sending the body, not on a timer. Refresh failure
+  does not extend expiry.
+- `BYPASS`: lookup failure, contention timeout or unsuitable response.
+  Early skips may omit the header. Cache failures do not retry the handler
+  or suppress its errors.
+
+## HTTP eligibility
+
+Register directly on the app after setup, with `@app.get` above `@sun.cache`.
+Never cache personalised, permission-dependent or side-effecting handlers.
+Keys include namespace, tag generation, policy durations, scheme, root path,
+path, raw query (order matters) and all values of Host, Accept, Accept-Language,
+Accept-Encoding and Origin. Other custom identity headers do not vary the key.
+
+- Dependencies, body/header/cookie parameters and injected request, connection,
+  response, background tasks or security scopes skip caching.
+- Only GET with Content-Length absent or exactly `0` qualifies. Authorization,
+  Proxy-Authorization, Cookie, X-API-Key, Range, Transfer-Encoding, Cache-Control,
+  Pragma, If-Match, If-None-Match, If-Modified-Since, If-Unmodified-Since
+  and If-Range bypass it.
+- Store only buffered byte responses with status 200 and no background task.
+  Allowed headers: Content-Type, Content-Length, Content-Language, Content-Encoding,
+  ETag, Last-Modified, Cache-Control and Vary. Set-Cookie or any extra header
+  disqualifies the response. Vary may list only the five keyed headers.
+  Cache-Control containing `private`, `no-store`, `no-cache` or `max-age=0`
+  prevents storage. Other max-age values do not set the broker TTL.
+
+## Memoization
+
+```python
+from fastapi import FastAPI
+from sunstrike import Sunstrike
+
+app = FastAPI()
+sun = Sunstrike(app, namespace="shop:totals")
+
+@sun.memoize(ttl="2m")
+async def total(prices: list[int]) -> int:
+    return sum(prices)
+```
+
+Sync functions raise `TypeError` at decoration. Use JSON-native arguments
+and results with finite numbers and string object keys. Hits decode JSON
+(tuples become lists). Unsupported inputs can bypass lookup; unserialisable
+results are returned uncached. Keys distinguish qualified function names,
+positional arguments and sorted keyword pairs; omitted defaults and explicit
+arguments can differ.
+
+Both caches skip encoded payloads over 1 MiB minus 1 KiB, including HTTP
+header metadata. Internal `__sun:` keys count towards storage even when
+hidden in Studio. See `sunstrike docs monitoring`.
+
+---
+
+# Python storage and raw commands
+
+Use `sunstrike.Broker` for blocking UTF-8 calls and `sunstrike.AsyncBroker`
+for awaited calls on one event loop. Both connect lazily to a running broker.
+The namespace defaults to empty. A nonempty namespace has trailing slashes
+removed before `/` is appended to prefix keys, queues and watch filters.
+This is a naming convention, not access control.
+
+- `with Broker()` uses one locked TCP command socket at `127.0.0.1:6380`
+  with no timeout by default. `close()` releases it; another call reconnects.
+- `async with AsyncBroker()` pools up to 8 connections. Its 0.5-second
+  request timeout includes waiting for a slot. `socket_path` selects a Unix
+  socket; otherwise use TCP (`host` defaults to `127.0.0.1`). If neither
+  path nor port is supplied, resolution is `SUNSTRIKE_SOCKET`, then
+  `SUNSTRIKE_PORT`, then port 6380. `await close()` is final.
+
+## Values and deadlines
+
+`get` returns text or `None` for missing or expired keys. `delete` returns
+1 if removed, otherwise 0. `set` returns `True` and replaces both value and
+deadline. Omit `ttl` for no expiry. With `nx=True`, an existing key is left
+untouched and the result is `False`. Durations are positive integers with
+`ms`, `s`, `m`, `h` or `d` suffixes, up to `365d`. `pttl` returns remaining
+milliseconds rounded up, -1 for no expiry or -2 for absence.
+
+```python
+from sunstrike import Broker
+
+with Broker(namespace="shop") as db:
+    if db.set("quote:7", "19.95", ttl="5m", nx=True):
+        print("Created quote")
+    print(db.get("quote:7"), db.pttl("quote:7"))
+    print(db.command("KEYS", "shop/quote:"))
+```
+
+Only `AsyncBroker` has `incr` and `expire` helpers. Increment starts from
+zero if absent, adds 1 by default and preserves an existing deadline.
+Invalid signed 64-bit integers and overflow are errors. `expire` accepts
+a duration or integer **seconds** and returns 1 if updated, 0 if absent.
+
+```python
+import asyncio
+from sunstrike import AsyncBroker
+
+async def main():
+    async with AsyncBroker(namespace="shop") as db:
+        print(await db.incr("views"))
+        await db.expire("views", 60)
+        print(await db.command("GET", "shop/views"))  # bytes or None
+
+asyncio.run(main())
+```
+
+## Raw requests and failures
+
+`command` takes separate tokens for one reply, **without prefixing**.
+Use `command("HELP")` for server syntax, `command("INCRBY", "shop/views", "2")`
+for a sync increment or `command("GETDEL", "shop/quote:7")` to read and
+remove atomically. Sync tokens and text replies are `str`; async tokens
+may be `bytes`, `str` or `int` and text replies are `bytes`. Other replies
+are integers, `None` or lists. Empty calls, `USE`, `SUBSCRIBE` and `WATCH`
+raise `ValueError`.
+
+Server errors raise `sunstrike.BrokerError`. Handle transport failures,
+timeouts and decoding errors separately. Neither client replays failed
+requests: a lost reply does not mean the write failed.
+
+See `sunstrike docs queues` and `sunstrike docs events`.
+
+---
+
+# Python queues, leases and tasks
+
+`sunstrike.Broker` and `sunstrike.AsyncBroker` talk to a running broker.
+Both prefix queue names with the configured namespace. Await the async
+client's queue calls. Only the sync client provides `task` and `worker`.
+
+1. `push` stores a text payload. `enqueue` JSON-encodes a Python value
+   instead, rejecting non-finite floats. Both return a **push ID**, not
+   an acknowledgement token. Omit `delay` for immediate delivery.
+2. `take` polls without waiting. It returns `None` if nothing is ready
+   or a `Job(receipt, payload)` with an integer receipt and text payload.
+   Ready jobs are FIFO. Due delays and expired leases join the tail.
+   `depth` counts ready, delayed and leased jobs, not just ready jobs.
+3. A lease hides the job for 30 seconds by default. `delay` and `lease`
+   accept positive integer durations ending in `ms`, `s`, `m`, `h` or `d`
+   (maximum `365d`). `ack(queue, job.receipt)` returns 1 and removes the
+   job only for a live receipt on that queue. Wrong, stale or reused
+   positive receipts return 0. Redelivery gets a new receipt.
+
+## Run a JSON task
+
+```python
+from sunstrike import Broker
+
+with Broker(namespace="demo") as db:
+    @db.task("totals")
+    def total(order):
+        db.set("total:" + order["id"], str(sum(order["prices"])))
+
+    db.enqueue("totals", {"id": "a7", "prices": [120, 300]})
+    print(db.worker("totals", once=True, lease="10s"))
+```
+
+Registration is local to this client; the last handler per queue wins.
+Coroutine and generator functions are rejected with `TypeError`. A missing
+registration raises `KeyError`. The worker decodes JSON, calls the handler
+with that value alone and acknowledges on normal return, ignoring its result.
+JSON or handler errors propagate without acknowledgement. A rejected
+acknowledgement raises `BrokerError`.
+
+`once=True` polls once, returning `True` after success or `False` if idle.
+Otherwise the worker loops until interrupted or an error escapes, sleeping
+`poll_interval` seconds (default 0.1) only when idle.
+
+## Handle text explicitly with asyncio
+
+```python
+import asyncio
+from sunstrike import AsyncBroker, BrokerError
+
+async def main():
+    async with AsyncBroker(namespace="demo") as db:
+        await db.push("labels", "fragile")
+        job = await db.take("labels", lease="15s")
+        if job is not None:
+            print(job.payload)
+            if not await db.ack("labels", job.receipt):
+                raise BrokerError("Lease no longer valid")
+
+asyncio.run(main())
+```
+
+Allow time for processing and acknowledgement. Leases are not automatically
+renewed. Work can run more than once, so make side effects idempotent using
+a stable ID in the payload, not the receipt.
+
+See `sunstrike docs storage` and `sunstrike docs events`.
+
+---
+
+# Python channel messages and key changes
+
+`sunstrike.Broker` offers two blocking live streams. Each uses its own
+connection to a running broker and waits for the subscription acknowledgement
+before returning. Open the stream **before** triggering the event.
+
+```python
+from sunstrike import Broker
+
+with Broker(namespace="shop", timeout=5) as db:
+    with db.subscribe("shop/alerts") as messages:
+        print(db.publish("shop/alerts", "restocked"))
+        print(next(messages))  # ["message", "shop/alerts", "restocked"]
+
+    with db.watch("stock:") as changes:
+        db.set("stock:42", "8")
+        print(next(changes))  # ["change", "shop/stock:42", "set"]
+```
+
+- `subscribe` matches an exact channel. Neither `subscribe` nor `publish`
+  applies the namespace. `publish` returns a subscriber count, not confirmation
+  of processing. `AsyncBroker` supports `await db.publish(channel, message)`
+  but has no subscription or watch helper.
+- `watch` matches a literal key prefix, not a glob. It adds the namespace
+  to the filter and returns the **full** key. `watch()` covers all keys in
+  that namespace, or all keys if unset. Actions are `set` (also increments
+  and successful `EXPIRE`), `del`, `expire` (deadline reached) and `evict`
+  (memory pressure). There is no value or queue event in the notification.
+
+Iterate with `for event in stream` for continuous delivery. Close each
+`Subscription` with `with` or `close()`; closing the command client alone
+does not close its streams. Reads block indefinitely by default. A timeout,
+disconnect or malformed event closes the stream and propagates the error.
+Resubscribe explicitly after failure. There is no backlog, replay or
+acknowledgement. Use a queue for work that needs redelivery.
+
+See `sunstrike docs queues` and `sunstrike docs storage`.
+
+---
+
+# Static assets
+
+Mount an existing public directory, not the project root. Create `static`
+before importing this app. No broker is needed to serve the files.
+
+```python
+from fastapi import FastAPI
+from sunstrike import Sunstrike
+
+app = FastAPI()
+sun = Sunstrike(app, profile="development")
+sun.static("/static", directory="static", cache_ttl="1h", compress=True)
+```
+
+`path` is the URL prefix; `directory` is a filesystem path. This is a
+Starlette StaticFiles mount for GET and HEAD, not an SPA fallback. Without
+the FastAPI integration, import `Assets` from `sunstrike.assets` and use
+`app.mount("/static", Assets(directory="static"))`.
+
+## Browser caching
+
+- `cache_ttl=None` on `sun.static` selects `7d` for `hackathon` (default)
+  or zero for `development`. Direct `Assets` defaults to `7d`. Explicit
+  values are nonnegative integer seconds or digit strings optionally
+  suffixed with `s`, `m`, `h` or `d`. No `ms` or fractions.
+- Ordinary files get `Cache-Control: public, max-age=<seconds>`. Zero means
+  revalidate, not no-store. Fingerprinted basenames such as `app.a1b2c3d4.js`
+  get `immutable` and at least 31,536,000 seconds **even in development**.
+  The fingerprint is 8–64 hex digits at the start or after `.`, `_` or `-`,
+  followed by a dot. Change the filename when the content changes.
+- Validators apply to the selected representation. If-None-Match (including
+  weak matches and `*`) takes precedence over If-Modified-Since. A match
+  returns 304. HEAD sends headers without a body.
+
+## Compression
+
+`compress=True` adds `Vary: Accept-Encoding`. Quality weights rank Brotli,
+gzip and explicit identity in that tie order. Wildcards apply to compressed
+formats; implicit identity is the fallback unless excluded by `*;q=0`.
+Range requests prefer identity whenever allowed. No acceptable available
+representation means 406. `compress=False` serves the original without
+encoding negotiation.
+
+For each preferred compression format, the original must exist. A nonempty
+regular `.br` or `.gz` sibling at least as new as the original wins for that
+format. Otherwise the server can compress on demand if the result is smaller:
+
+- 512 bytes through 2 MiB inclusive; `text/*`, SVG, JavaScript, JSON,
+  manifest+json, WebAssembly or XML.
+- Dynamic Brotli needs the optional `brotli` module. Prebuilt Brotli and
+  gzip do not. Precompress large bundles and regenerate siblings on changes.
+
+This policy controls HTTP caching, not `@sun.cache`. See `sunstrike docs cache`.
+
+## SPA routing
+
+Use `sunstrike serve` or `from sunstrike.spa import attach_frontend` and
+`attach_frontend(app, "web/dist", api_prefix="/api")` once, not both.
+Existing routes, redirects, method errors and WebSockets take precedence.
+Only unmatched GET/HEAD paths outside the API prefix are considered.
+HTML navigations accepting HTML/XHTML can fall back to index.html, but
+missing assets under `/assets` and dotted filenames do not. The index
+requires revalidation (`no-cache`); Vite JS/CSS bundles with eight-character
+hashes can be cached immutably for a year. Never serve the source tree.
+
+---
+
+# HTTP monitoring and broker metrics
+
+`Sunstrike(app)` enables HTTP monitoring by default. Open Studio at
+`http://127.0.0.1:8080` with `sunstrike dev` or `sunstrike serve`.
+`--dashboard-port` changes the port; `--no-dashboard` stops the UI, not
+collection. `Sunstrike(app, monitor=False)` stops automatic observations for
+that app without disabling caching.
+
+## Read a snapshot
+
+Run this against the same broker as the app. `METRICS` returns JSON bytes
+from `AsyncBroker.command`; it does not reset counters.
+
+```python
+import asyncio
+import json
+
+from sunstrike import AsyncBroker
+
+async def main():
+    async with AsyncBroker() as broker:
+        report = json.loads(await broker.command("METRICS"))
+        print(report["requests"], report["p95_ms"])
+        for endpoint in report["endpoints"]:
+            print(endpoint["route"], endpoint["errors"])
+
+asyncio.run(main())
+```
+
+The rolling window is broker-wide across workers, apps and namespaces.
+Samples expire after 60 seconds and do not survive restart.
+
+| Fields | Meaning |
+| --- | --- |
+| `window_s`, `requests`, `rps` | Window length, accepted samples and requests divided by 60 even immediately after startup |
+| `p50_ms`, `p95_ms`, `p99_ms` | Nearest-rank latency percentiles in milliseconds; zero when empty |
+| `hits`, `misses`, `stale`, `bypass` | HTTP cache outcomes, not function memoization; undecorated requests count as bypass |
+| `errors`, `bytes` | Status 400 or higher, and total observed response body bytes |
+| `endpoints` | Rows with `route`, `requests`, `p95_ms`, `hits`, `misses` and `errors` only |
+
+For a fresh-hit fraction among cache outcomes, divide `hits` by
+`hits + misses + stale` when nonzero. For broker resource usage rather
+than HTTP traffic, `STATS` returns alternating names and numbers for
+`keys`, `queues`, `bytes`, `limit`, `clients` and `persistence`.
+
+## What gets recorded
+
+The middleware labels HTTP requests by method and route template, e.g.
+`GET /items/{item_id}`, using `<other>` if no route path is available.
+It excludes query strings and WebSockets. Time runs until the final ASGI
+body message, excluding subsequent background work, or until application
+exit if no final body was seen. Status defaults to 500 before response
+start. This is not client round-trip time.
+
+For custom instrumentation only, `OBSERVE route elapsed_us status bytes cache`
+returns `OK`. Avoid double counting monitored requests. Use a stable UTF-8
+label of 1–512 bytes, nonnegative integer microseconds and body bytes, status
+100–599 and exactly `hit`, `miss`, `stale` or `bypass`.
+
+At 256 distinct labels the broker rejects new labels; at 1,000,000 samples
+it rejects further observations until space frees up. Automatic reporting
+is best effort: failures log at debug level without failing the request.
+See `sunstrike docs cache` for bypass and refresh behaviour.
+
+---
+
+# Sunstrike recipes
+
+Each API example can stand alone as `main.py`. Stop the previous stack before
+starting another on the same ports.
+
+## FastAPI with a Vite frontend
+
+```python
+from fastapi import FastAPI
+from sunstrike import Sunstrike
+
+app = FastAPI()
+sun = Sunstrike(app)
+
+@app.get("/api/items")
+@sun.cache("30s")
+async def items():
+    return ["poster", "sticker"]
+```
+
+With a Vite project in `frontend` and its dependencies installed, run
+`sunstrike dev main:app --frontend frontend --reload`. In the browser app use
+`fetch("/api/items")`. Open the printed Frontend URL, not the API URL. Vite
+forwards `/api` to FastAPI without stripping the prefix.
+
+For a demo without a running Node server, stop dev, run
+`npm --prefix frontend run build` and then
+`sunstrike serve main:app --frontend frontend/dist`. Open the App URL.
+
+## Invalidate every cached variant after a write
+
+```python
+from fastapi import FastAPI
+from sunstrike import Sunstrike
+
+app = FastAPI()
+sun = Sunstrike(app, namespace="shop")
+
+@app.get("/api/price")
+@sun.cache("5m", tag="prices")
+async def price(sku: str):
+    return {"price": await sun.get(f"shop/price/{sku}")}
+
+@app.put("/api/price")
+async def update_price(sku: str, cents: int):
+    await sun.set(f"shop/price/{sku}", str(cents))
+    await sun.invalidate("prices")
+    return {"updated": sku}
+```
+
+This local example uses temporary keys and an unprotected write route. In an
+app, authorise the write and invalidate **after** the database commit. Tag
+rotation makes old entries unreachable, including results of older in-flight
+requests. It does not delete the underlying price keys. Invalidation can fail
+independently of the write, so handle errors and keep a bounded TTL.
+
+Run `sunstrike dev main:app`. Request `/api/price?sku=poster` twice, PUT
+`/api/price?sku=poster&cents=500` and repeat the GET. Expect a fresh `MISS`
+after the PUT, even for other previously cached SKUs under that tag.
+
+## Generate text in a separate worker
+
+Return a job ID immediately and let the client poll. In `main.py`:
+
+```python
+from uuid import uuid4
+from fastapi import FastAPI
+from sunstrike import Sunstrike
+
+app = FastAPI()
+sun = Sunstrike(app)
+
+@app.post("/api/generate", status_code=202)
+async def generate(prompt: str):
+    job_id = uuid4().hex
+    await sun.enqueue("ai/generate", {"id": job_id, "prompt": prompt})
+    return {"id": job_id}
+
+@app.get("/api/results/{job_id}")
+async def result(job_id: str):
+    return {"text": await sun.get(f"ai/results/{job_id}")}
+```
+
+In `worker.py`, replace the stand-in with a synchronous model call. Keep
+provider credentials in the worker, not the payload.
+
+```python
+from sunstrike import Broker
+
+with Broker(port=6380) as broker:
+    @broker.task("ai/generate")
+    def generate(job):
+        key = f"ai/results/{job['id']}"
+        if broker.get(key) is None:
+            text = f"Demo response to: {job['prompt']}"
+            broker.set(key, text, ttl="10m", nx=True)
+
+    broker.worker("ai/generate", lease="2m")
+```
+
+1. Run `sunstrike dev main:app --broker-port 6380`.
+2. In another terminal, run `python worker.py`.
+3. POST `/api/generate?prompt=hello`. GET `/api/results/{id}` with the returned
+   ID. A null result means pending, missing or expired. Stop polling on timeout.
+
+The worker acknowledges only after the handler returns. Set a model timeout
+shorter than the lease and supervise the worker: exceptions exit the loop.
+`nx=True` protects an existing result, not the model call. Pass the job ID as
+a provider idempotency key where supported. For real users, authorise result
+access, send sensitive prompts in request bodies and persist job status and
+important results outside the temporary store.
+
+## Temporary state or a session?
+
+For a disposable draft, use a key derived from a verified user ID:
+
+```python
+from sunstrike import AsyncBroker
+
+async def save_draft(broker: AsyncBroker, user_id: str, text: str):
+    await broker.set(f"draft/{user_id}", text, ttl="15m")
+```
+
+Read it with `await broker.get(key)` and treat `None` as an absent draft.
+For login sessions use your framework's session and authentication mechanisms.
+A TTL neither authenticates a user nor issues, rotates or revokes cookies.
+
+## Pub/sub or realtime browser updates?
+
+For live server notifications, start a blocking listener in a separate process:
+
+```python
+from sunstrike import Broker
+
+with Broker() as broker, broker.subscribe("catalog") as events:
+    for kind, channel, message in events:
+        print(channel, message)
+```
+
+After a successful change, call `await sun.publish("catalog", "prices")`
+in the API. Use `broker.watch("shop/price/")` instead to observe key changes
+without explicit publication. Neither stream replays missed events.
+
+For browser updates, have your backend authorise WebSocket or SSE clients
+and forward selected events. Fetch current state on connect and reconnect.
+Use a queue instead when a worker must claim and acknowledge work.
+
+---
+
+# Troubleshooting Sunstrike
+
+## The stack will not start
+
+- **Missing command or import:** Check the active virtual environment and
+  `sunstrike --help`. Use the matching project wheel. The standalone Python
+  SDK is not the complete distribution with native binaries and Studio.
+- **Wrong app discovered:** Run `sunstrike dev main:app --app-dir backend`
+  for `backend/main.py` exporting `app`. With an explicit app, also specify
+  `--frontend frontend` if you want Vite.
+- **Port busy:** Stop the old process or use distinct ports. `--broker-port 0`
+  picks a free port. Give external workers the printed port explicitly:
+  `Broker(port=...)` does not inherit the API process's settings.
+- **Reload fails:** Use `--reload` with one Uvicorn worker. To test sharing
+  across processes, omit reload and use `--workers 2`.
+- **Frontend missing or returning HTML:** For `dev`, point `--frontend` at
+  the Vite project with installed dependencies and Node available. For `serve`,
+  point it at build output containing `index.html`, never the source tree.
+  Match `--api-prefix` to both the browser URL and the FastAPI route.
+
+## No cache hit
+
+Repeat `curl -i http://127.0.0.1:8000/api/items` against your own cached
+route, adjusting the path and port. Browser reloads can send cache directives.
+
+| Symptom | What to check |
+| --- | --- |
+| No `X-Sunstrike-Cache` | Configure `Sunstrike(app)` before registration. Put `@app.get` above `@sun.cache`. Check route dependencies, injected request objects, cookies, authorisation and conditional headers. These can skip caching entirely. |
+| `BYPASS` | Check broker connectivity and lock waits. Use a small buffered 200 response without background tasks, private cache directives, `Set-Cookie` or custom headers. |
+| Repeated `MISS` | Compare raw query strings, host, origin and content negotiation headers. Check TTL, namespace, lease length and eviction. Encoded entries near or over one MiB may not be stored. |
+| `STALE` | A configured stale window permits the previous response while a lease holder refreshes it. Check refresh errors or omit `stale` if this is unsuitable. |
+| Old result after a write | Await `sun.invalidate(tag)` after committing. Match the tag and cache namespace across processes. A direct key write does not invalidate cached HTTP responses. |
+
+Do not remove authentication to obtain hits. Cache a pure async function with
+JSON inputs and outputs using `@sun.memoize` instead, including every relevant
+access boundary in its arguments. Cache lookups can fall back to the origin;
+direct storage, queue and invalidation calls can raise errors.
+
+## Jobs never run or run twice
+
+- `sun.enqueue` queues JSON. It does not start a consumer. Run a separate
+  `Broker.worker` with a synchronous `@broker.task` handler registered on
+  that same instance. Use `push` with `take` for raw text.
+- Match the broker address and effective queue name. `Sunstrike(namespace=...)`
+  scopes caching only. Client namespaces prefix keys and queues, not pub/sub
+  channels or raw `command` arguments.
+- Depth includes delayed and leased jobs. `take` can return `None` even when
+  depth is positive. `once=True` polls once rather than waiting for work.
+- A handler exception stops the Python worker. Restart it after addressing the
+  error. An expired lease allows redelivery. Acknowledge the current receipt,
+  not a job ID. An ACK of zero means the receipt is no longer valid.
+- A timeout does not prove a write failed. Avoid blindly repeating enqueues
+  or increments. Use stable job IDs and idempotent side effects.
+
+## Missing data or events
+
+Default storage is in memory. Reuse the same `--data-dir` for persistence;
+only one broker can own it. Expiry continues across downtime. `--max-bytes`
+limits logical data, not process memory. Keys can be evicted and writes can
+fail if queued jobs occupy the budget.
+
+Subscribe before publishing. `subscribe` receives channel messages; `watch`
+reports key changes by prefix. Reconnect and fetch current state after a
+disconnect. Neither subscription is a durable event log.
+
+## Unsupported APIs and deployment assumptions
+
+- Use `@sun.cache`, not `@sun.cached`. There is no `@sun.limit`, `@sun.every`,
+  `sun.rate_limit`, `sun.sessions`, `sun.realtime`, `sun.task` or `sun.worker`.
+  Use framework session middleware, application WebSockets or SSE and a
+  separate job consumer. See `sunstrike docs recipes`.
+- Python `AsyncBroker` has no `subscribe`, `watch` or `worker`. Use `take`
+  and `ack` for async processing. Keep blocking `Broker` subscriptions off
+  the event loop. Raw `command` rejects `USE`, `SUBSCRIBE` and `WATCH`.
+- RESP is a wire format, not full Redis compatibility. Check
+  `sunstrike docs commands` before using another client's commands. `WATCH` is a change
+  stream, not a Redis transaction primitive.
+- This is a single-node service without authentication, TLS, replication or
+  failover. Namespaces are not access controls. Keep Studio and the broker
+  on trusted local interfaces, never directly accessible to browsers.
+
+---
+
+# Command reference
+
+Commands and option names are case-insensitive. Names and values are case-sensitive.
+Durations are positive integers followed by `ms`, `s`, `m`, `h`, or `d`, up to
+365 days. Examples: `250ms`, `30s`, `5m`, `1h`, `7d`. `(nil)` denotes a null reply,
+not an empty string.
+
+## Keys and namespaces
+
+| Command | Reply |
+| --- | --- |
+| `SET key value [TTL duration] [NX]` | `OK`, or null if `NX` found an existing key. Overwriting without a TTL removes any old expiry. `EX seconds` and `PX milliseconds` are alternatives to `TTL`. |
+| `GET key` | Value or null. |
+| `DEL key` | `1` if deleted, otherwise `0`. |
+| `GETDEL key` | Read and remove a key atomically; null on a miss. |
+| `EXISTS key` | `1` for a live key, otherwise `0`. |
+| `EXPIRE key duration` | Replace the TTL, returning `1` on success or `0` if absent. |
+| `INCR key`, `INCRBY key amount` | Signed 64-bit counter, initially zero. Preserves the deadline; rejects overflow. |
+| `DELIF key expected` | Delete only on a byte-for-byte match. Returns `1` or `0`. |
+| `SETIF lock token key value TTL duration` | If the lock matches, set the value and remove the lock in one command. Returns `1` or `0`. |
+| `PTTL key` | Milliseconds remaining, `-1` for no expiry, `-2` if missing. |
+| `DBSIZE` | Live key count in the current namespace, including nested prefixes. |
+| `USE path` | Prefix subsequent names on this connection with `path/`. `USE /` resets to root. Maximum path length: 256 bytes. |
+| `KEYS [prefix]`, `QUEUES [prefix]` | Sorted names relative to the namespace. Literal prefix, not a glob. |
+
+`USE demo` followed by `SET status ready` writes `demo/status`. Use the interactive
+CLI for commands that share a session. The SDK `namespace` option prefixes keys,
+watch filters and queues client-side, but leaves channel names literal. Wire-level
+`USE` also scopes channels. Neither mechanism isolates tenants.
+
+## Work queues
+
+| Command | Reply |
+| --- | --- |
+| `QPUSH queue payload [DELAY duration]` | Job ID. Delayed jobs do not block ready jobs. |
+| `QTAKE queue [LEASE duration]` | `[receipt, payload]` or null immediately. Default lease: 30 seconds. |
+| `QACK queue receipt` | `1` for a live receipt on this queue, otherwise `0`. |
+| `QLEN queue` | Total ready, delayed, and leased jobs. |
+
+Ready jobs are FIFO. Expired leases rejoin the tail. **Acknowledge the receipt
+from `QTAKE`, not the ID from `QPUSH`.** Each new delivery gets a new receipt.
+Choose a lease longer than the handler's expected runtime. There is no retry
+limit or dead-letter queue; a failing job can return indefinitely.
+
+## Live events
+
+| Command | Reply |
+| --- | --- |
+| `PUBLISH channel message` | Number of subscriber connections that accepted the event for delivery. |
+| `SUBSCRIBE channel` | `["subscribe", channel, 1]`, then `["message", channel, payload]`. |
+| `WATCH prefix` | `["watch", prefix, 1]`, then `["change", key, action]`. Use `WATCH ""` for all keys. |
+
+Actions are `set`, `del`, `expire`, and `evict`. `WATCH` is a change feed,
+not Redis optimistic locking. Each stream needs its own connection. Wait for
+the initial reply before publishing. Disconnect to stop. A slow consumer may
+be disconnected; no event history is retained.
+
+## Administration
+
+| Command | Reply |
+| --- | --- |
+| `PING [message]` | `PONG` or the supplied message. |
+| `STATS` | Global alternating names and numbers: `keys`, `queues`, `bytes`, `limit`, `clients`, `persistence`. |
+| `METRICS` | Rolling 60-second FastAPI metrics as JSON, including per-route aggregates. |
+| `OBSERVE route elapsed_us status bytes cache` | Record a sample (`hit`, `miss`, `stale` or `bypass`). Normally sent by the SDK. |
+| `SAVE` | `OK` after a checkpoint, or an error without `--data-dir`. |
+| `HELP` | Command syntax. |
+
+## Operating limits
+
+- Server: `./build/sunstrike [--port 6380] [--socket PATH] [--data-dir PATH] [--max-bytes N]`.
+  Port `0` selects a free port. The CLI takes `--port` before the command.
+- `--socket PATH` adds an owner-only Unix socket alongside loopback TCP. Use
+  `./build/sunstrike-cli --socket PATH PING`. Existing socket paths are not overwritten.
+- One `poll` loop, 128 connected clients. Requests are
+  RESP2 arrays of 1–16 bulk strings, up to 1 MiB including framing. No inline
+  protocol, `HELLO`, RESP3, `SELECT`, or transactions. Disable transactions
+  when using redis-py pipelines. List replies are limited to 8 MiB; use a prefix.
+- Logical storage charge: 32 bytes per key or job plus the byte lengths of
+  its name and value or payload. Zero means unlimited. Indexes, network buffers
+  and temporary snapshots require additional memory. `GET` and `SET` refresh LRU.
+- Use a dedicated local filesystem directory for persistence. Checkpoints occur
+  on `SAVE`, graceful shutdown, and when the journal would reach 16 MiB.
+  A truncated final record is discarded on recovery; checksum failures stop startup.
+  A lost reply does not prove a write failed. Check state before retrying.
+  The new reader supports v1 images and v2 deltas. Do not downgrade a data
+  directory with pending deltas to a v1-only reader.
+
+---
+
+# TypeScript client for Node.js
+
+This TCP client is for Node 20+, not browser code. From the repository
+run `npm --prefix sdk/typescript ci` and `npm --prefix sdk/typescript run build`.
+Install the built local package in your Node project with
+`npm install /path/to/sunstrike/sdk/typescript`. The Python wheel does
+not install a Node module. In a browser call your HTTP API instead.
+
+Import the named `Broker` from `sunstrike-broker`. `new Broker(options?)`
+accepts `BrokerOptions`: `host` defaults to `"127.0.0.1"`, `port` to 6380
+and `namespace` to `""`. A nonempty namespace adds `namespace + "/"` to
+keys, queues and watch filters, not channels. Supply it without a trailing
+slash. The client connects lazily to a running server.
+
+```typescript
+import { Broker } from "sunstrike-broker";
+
+const db = new Broker({ namespace: "demo" });
+try {
+  await db.enqueue("totals", { id: "a7", cents: 420 });
+  await db.workOnce<{ id: string; cents: number }>("totals", async order => {
+    await db.set(`total:${order.id}`, String(order.cents), { ttl: 60000 });
+  });
+} finally {
+  db.close();
+}
+```
+
+## Public operations
+
+Results below are awaited except for `close()`. Names, messages and stored
+values are strings. `Duration` is a number in **milliseconds** or a duration
+string. Use positive integers with `ms`, `s`, `m`, `h` or `d` (max `365d`).
+
+- `ping(message?)` returns `"PONG"` or the echoed message. `help()` returns
+  command text. `dbsize()` counts live keys globally. No public raw command
+  method is exposed.
+- `get(key)` returns `string | null`. `set(key, value, options?)` returns
+  `true` on write or `false` if `SetOptions.nx` blocks replacement (default
+  false). Omitting `ttl` makes the write persistent. `delete(key)` returns
+  whether removed. `pttl(key)` returns milliseconds, -1 persistent or -2 absent.
+- `push(queue, payload, options?)` sends text; `enqueue` JSON-stringifies
+  instead and rejects an undefined JSON result. Both return a numeric push
+  ID. `PushOptions.delay` defaults to immediate delivery.
+- `take(queue, options?)` polls for a `Job` (`receipt: number`, `payload:
+  string`) or `null`. `TakeOptions.lease` defaults to 30 seconds on the server.
+  `ack(queue, receipt)` returns `true` only for a live lease on that queue.
+  Use the receipt, not the push ID. Expiry permits redelivery with a new
+  receipt. `depth(queue)` counts ready, delayed and leased jobs.
+- `workOnce<T>(queue, handler, options?)` uses `TakeOptions`. It returns
+  `false` if idle. Otherwise it parses JSON, awaits `Handler<T>(payload, job)`
+  (`void` or `Promise<void>`), acknowledges and returns `true`. `T` defaults
+  to `unknown` and is not validated. Parsing or handler errors skip the ack;
+  a stale ack throws. Make handlers idempotent.
+- `worker<T>(queue, handler, options?)` repeats that cycle. `WorkerOptions`
+  adds `once` (default false), `pollMs` (100, idle only) and `signal`
+  (`AbortSignal`). Once mode returns the single poll result. Aborting stops
+  the loop with `false`, not an interruption of an active handler.
+
+## Live streams and errors
+
+`publish(channel, message)` returns a count. Await `subscribe(channel,
+listener)` for exact-channel callbacks `(message, channel)` or `watch(prefix,
+listener)` for `(fullKey, action)` with `set`, `del`, `expire` or `evict`.
+Each returns a dedicated `Subscription` after acknowledgement. Call its
+`close()` to stop. Its `closed` promise resolves to `undefined` on normal
+close or an `Error` on failure. Listeners are synchronous, not awaited.
+
+Command failures reject promises. A later request can reconnect after
+disconnection; requests are not replayed. `Broker.close()` is synchronous
+and final: it closes commands and streams and rejects pending requests.
+
+See `sunstrike docs queues` and `sunstrike docs events`.
+
+---
+
+# Embedded C++ broker
+
+Include `<sunstrike/broker.hpp>` and link the CMake target `sunstrike_core`.
+`sunstrike::Broker` is an in-process, single-threaded store, not a network
+client. Serialise all access. Names and payloads are `std::string` with no
+automatic prefix or JSON conversion. `Broker::Duration` is
+`std::chrono::milliseconds`. Live deadlines use a monotonic clock.
+
+```cpp
+#include <sunstrike/broker.hpp>
+using namespace std::chrono_literals;
+
+int main() {
+    sunstrike::Broker db;
+    db.push("labels", "fragile");
+    if (auto job = db.take("labels", 30s)) {
+        db.set("last-label", job->payload, 5min);
+        return db.ack("labels", job->receipt) ? 0 : 1;
+    }
+    return 1;
+}
+```
+
+## Keys and notifications
+
+- `set(key, value, ttl)` returns void. Omitted or zero TTL replaces any
+  deadline with persistent storage. Negative TTL deletes immediately.
+  `get(key)` returns `std::optional<std::string>` and updates recency on hit.
+  `del(key)` returns whether a live key was removed.
+- `increment(key, delta)` defaults to +1 from zero if missing and preserves
+  existing expiry. It returns the new `std::optional<std::int64_t>` result
+  or `std::nullopt` for invalid numeric text or overflow.
+- `pttl(key)` returns remaining milliseconds rounded up, -1 persistent or
+  -2 missing. `size()` counts live keys. `keys(prefix)` and `queues(prefix)`
+  return sorted vectors of matching full names. Pass `""` for all.
+- Assign `on_change` a synchronous callback taking key and action as
+  `const std::string&`. Actions are `set`, `del`, `expire` and `evict`.
+  The callback must not throw or reenter the broker.
+
+## Queues
+
+`push(queue, payload, delay)` returns a `std::uint64_t` push ID. Delay
+defaults to zero; nonpositive delays are immediate. `take(queue, lease)`
+requires an explicit positive lease or throws `std::invalid_argument`.
+It polls the ready FIFO and returns `std::optional<sunstrike::Job>` with
+a fresh `std::uint64_t receipt` and string `payload`, or `std::nullopt`.
+`ack(queue, receipt)` removes a live delivery and returns true only on
+success. A push ID is not a receipt. Expired leases allow redelivery.
+`depth(queue)` counts ready, delayed and leased jobs. ID exhaustion throws
+`std::overflow_error`.
+
+## Memory and snapshots
+
+`sweep()` expires keys and promotes due delays and expired leases. Call it
+before `bytes()` for current logical usage: 32 bytes plus name and data
+lengths per key or job. `set_limit(bytes)` sets a shared budget (zero is
+unlimited, the default). Pressure evicts least recently used keys, never
+jobs. Impossible writes or limits below job usage throw `std::length_error`.
+
+`dump()` returns a binary snapshot string. `restore(std::string_view)`
+atomically replaces data, retaining the local limit and observer without
+notifications. Invalid snapshots throw `std::invalid_argument`. Elapsed
+wall time counts towards expiry and delays. Interrupted leases become
+ready again; old receipts cannot acknowledge them.
+
+See `sunstrike docs storage` and `sunstrike docs queues` for network clients.
+
+---
+
+# Python API signatures
+
+Call these methods on instances. `await` marks coroutine calls. `Sunstrike`
+exposes `memoize` and `invalidate` on the instance, not the class.
+`_Payload` means JSON-compatible data. `_Endpoint`, `_AsyncFunction`
+and `_Handler` preserve the decorated callable's type. These are type
+variables or aliases, not imports required by applications.
+
+Import `Sunstrike`, `Broker`, `AsyncBroker`, `Job`, `Subscription` and
+`BrokerError` from `sunstrike`. A Job has `receipt: int` and `payload: str`.
+Use `subscribe` or `watch` to obtain a Subscription. Import `Assets` from
+`sunstrike.assets` and `attach_frontend` from `sunstrike.spa`.
+
+## Sunstrike
+
+- `Sunstrike(app: FastAPI, *, profile: Literal['hackathon', 'development']='hackathon', namespace: str | None=None, broker: AsyncBroker | None=None, monitor: bool=True, wait: float=2.0, lease: str='15s')`
+- `await Sunstrike.get(key: str) -> str | None` Return the UTF-8 value or None if the key is missing.
+- `await Sunstrike.set(key: str, value: str, ttl: str | None=None, *, nx: bool=False) -> bool` Store a value, returning False if nx prevents an overwrite.
+- `await Sunstrike.delete(key: str) -> int` Delete the key and return 1 if it existed, otherwise 0.
+- `await Sunstrike.incr(key: str, amount: int=1) -> int` Add to a counter and return its new value, starting from zero.
+- `await Sunstrike.expire(key: str, ttl: str | int) -> int` Set expiry as a duration or integer seconds and return 0 if absent.
+- `await Sunstrike.enqueue(queue: str, payload: _Payload, delay: str | None=None) -> int` Queue a JSON-encoded payload and return the job ID.
+- `await Sunstrike.publish(channel: str, message: str) -> int` Publish to a literal channel and count subscribers accepting delivery.
+- `Sunstrike.cache(ttl: str='1m', *, stale: str | None=None, tag: str | None=None) -> Callable[[_Endpoint], _Endpoint]` Cache public, side-effect-free GET responses. Place below @app.get.
+- `Sunstrike.static(path: str, *, directory: str | PathLike[str], cache_ttl: str | int | None=None, compress: bool=True) -> None` Mount a public directory with optional compression and browser caching.
+- `Sunstrike.memoize(ttl: str='1m', *, tag: str | None=None) -> Callable[[_AsyncFunction], _AsyncFunction]` Cache a pure async function with JSON-native arguments and results.
+- `await Sunstrike.invalidate(tag: str) -> None` Rotate the tag so concurrent older computations cannot repopulate it.
+
+## AsyncBroker
+
+- `AsyncBroker(*, host: str='127.0.0.1', port: int | None=None, socket_path: str | bytes | os.PathLike[str] | None=None, timeout: float=0.5, pool_size: int=8, namespace: str='')`
+- `await AsyncBroker.close() -> None` Close idle and active connections and reject further requests.
+- `await AsyncBroker.command(*args: bytes | str | int) -> bytes | int | None | list` Send one unprefixed command. The timeout includes waiting for a slot.
+- `await AsyncBroker.get(key: str) -> str | None` Return the UTF-8 value or None if the key is missing.
+- `await AsyncBroker.set(key: str, value: str, ttl: str | None=None, nx: bool=False) -> bool` Store a value, returning False if nx prevents an overwrite.
+- `await AsyncBroker.delete(key: str) -> int` Delete the key and return 1 if it existed, otherwise 0.
+- `await AsyncBroker.pttl(key: str) -> int` Return milliseconds left, -1 for no expiry or -2 for a missing key.
+- `await AsyncBroker.incr(key: str, amount: int=1) -> int` Add to a counter and return its new value, starting from zero.
+- `await AsyncBroker.expire(key: str, ttl: str | int) -> int` Set a duration such as '500ms' or an integer number of seconds.
+- `await AsyncBroker.push(queue: str, payload: str, delay: str | None=None) -> int` Queue a string with an optional delay and return the job ID.
+- `await AsyncBroker.take(queue: str, lease: str | None=None) -> Job | None` Lease a ready job or return None immediately.
+- `await AsyncBroker.ack(queue: str, receipt: int) -> int` Acknowledge a delivery and return 1 for a live receipt, otherwise 0.
+- `await AsyncBroker.depth(queue: str) -> int` Count ready, delayed and leased jobs.
+- `await AsyncBroker.enqueue(queue: str, payload: _Payload, delay: str | None=None) -> int` Queue a JSON-encoded payload and return the job ID.
+- `await AsyncBroker.publish(channel: str, message: str) -> int` Publish to a literal channel and count subscribers accepting delivery.
+
+## Broker
+
+- `Broker(host: str='127.0.0.1', port: int=6380, *, namespace: str='', timeout: float | None=None)`
+- `Broker.close() -> None` Close the command connection without closing subscriptions.
+- `Broker.command(*args: str) -> str | int | None | list` Send a raw, single-reply command. Names are not prefixed.
+- `Broker.get(key: str) -> str | None` Return the UTF-8 value or None if the key is missing.
+- `Broker.set(key: str, value: str, ttl: str | None=None, nx: bool=False) -> bool` Store a value, returning False if nx prevents an overwrite.
+- `Broker.delete(key: str) -> int` Delete the key and return 1 if it existed, otherwise 0.
+- `Broker.pttl(key: str) -> int` Return milliseconds left, -1 for no expiry or -2 for a missing key.
+- `Broker.push(queue: str, payload: str, delay: str | None=None) -> int` Queue a string with an optional delay and return the job ID.
+- `Broker.take(queue: str, lease: str | None=None) -> Job | None` Lease a ready job or return None immediately.
+- `Broker.ack(queue: str, receipt: int) -> int` Acknowledge a delivery and return 1 for a live receipt, otherwise 0.
+- `Broker.depth(queue: str) -> int` Count ready, delayed and leased jobs.
+- `Broker.publish(channel: str, message: str) -> int` Publish to a literal channel and count subscribers accepting delivery.
+- `Broker.subscribe(channel: str) -> Subscription` Stream [message, channel, payload] events for a literal channel.
+- `Broker.watch(prefix: str='') -> Subscription` Stream [change, key, action] events matching the namespaced prefix.
+- `Broker.enqueue(queue: str, payload: _Payload, delay: str | None=None) -> int` Queue a JSON-encoded payload and return the job ID.
+- `Broker.task(queue: str) -> Callable[[_Handler], _Handler]` Register a synchronous handler for decoded JSON jobs on this queue.
+- `Broker.worker(queue: str, *, once: bool=False, lease: str='30s', poll_interval: float=0.1) -> bool` Run until interrupted, acknowledging jobs after the handler succeeds.
+
+## Subscription
+
+- `Subscription.close() -> None` Stop reading events and disconnect.
+
+## Assets
+
+- `Assets(directory: str | os.PathLike[str], *, cache_ttl: str | int='7d', compress: bool=True)`
+- `await Assets.get_response(path: str, scope: Scope) -> Response` Serve the negotiated representation with cache headers and validators.
+
+## SPA routing
+
+- `attach_frontend(app: FastAPI, directory: str, api_prefix: str='/api') -> None` Attach dist files and an HTML navigation fallback to an existing app.

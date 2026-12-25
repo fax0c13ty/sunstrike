@@ -1,6 +1,6 @@
 ![Sunstrike — Build features, not infrastructure.](docs/sunstrike.svg)
 
-[**Quick start**](#quick-start) · [FastAPI](docs/fastapi.md) · [React + Vite](#try-react-and-typescript) · [Studio](dashboard/) · [Broker commands](docs/commands.md) · [**Русский**](README.ru.md)
+[**Quick start**](#quick-start) · [AI agents](#ai-agents) · [FastAPI](docs/fastapi.md) · [React + Vite](#try-react-and-typescript) · [Studio](dashboard/) · [Broker commands](docs/commands.md) · [**Русский**](README.ru.md)
 
 # Sunstrike for FastAPI
 
@@ -83,7 +83,39 @@ Open [your API](http://127.0.0.1:8000/api/products), [Swagger](http://127.0.0.1:
 and [Studio](http://127.0.0.1:8080). If the project includes an installed Vite
 frontend, open [the frontend](http://127.0.0.1:5173). `Ctrl+C` stops the stack.
 
-### Run the source demo
+## AI agents
+
+The team wheel includes an English [manual](llms.txt), [Python signatures](sdk/python/sunstrike/manual/api.md)
+and [agent skill](skills/sunstrike/SKILL.md). No checkout, running broker,
+GitHub account or network connection is required after installation.
+
+```sh
+sunstrike docs                    # list topics
+sunstrike docs queues             # read one topic
+sunstrike docs api --json         # names, parameters and async flags
+sunstrike docs --path             # local files, including llms.txt
+sunstrike docs --all              # full manual, also available as llms-full.txt
+```
+
+For tools that cannot run commands, attach [llms-full.txt](llms-full.txt).
+For project-local instructions, run these **optional** commands from your
+application root, reviewing the preview first:
+
+```sh
+sunstrike init --ai --dry-run
+sunstrike init --ai
+```
+
+This manages only a marked section of `AGENTS.md`, `CLAUDE.md` and
+`.github/copilot-instructions.md`. It creates the Cursor rule and local
+skill only if missing. Check the diff. Reload your agent if needed; file
+discovery depends on the tool. No agent or MCP service is installed.
+
+Try: *Read `sunstrike docs start` and `sunstrike docs queues`. Add a
+public cached GET and a separate JSON worker. Verify MISS, HIT and the
+worker's result without adding external services.*
+
+## Run the source demo
 
 For development on Sunstrike itself on Linux or macOS, use CMake 3.20+ and the editable SDK.
 From the repository root:

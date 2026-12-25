@@ -1,6 +1,6 @@
 ![Sunstrike — Создавай продукт, а не инфраструктуру.](docs/sunstrike.svg)
 
-[**Установка**](#установка-для-команды) · [FastAPI](docs/fastapi.md) · [React + Vite](docs/quickstart-ru.md) · [Studio](dashboard/) · [Команды брокера](docs/commands.md) · [**English**](README.md)
+[**Установка**](#установка-для-команды) · [ИИ-агенты](#ии-агенты) · [FastAPI](docs/fastapi.md) · [React + Vite](docs/quickstart-ru.md) · [Studio](dashboard/) · [Команды брокера](docs/commands.md) · [**English**](README.md)
 
 # Sunstrike для FastAPI
 
@@ -59,6 +59,37 @@ python -m pip install (Get-Item .\wheel\sunstrike-*.whl).FullName
 
 Если PowerShell блокирует активацию, вызывай `.\.venv\Scripts\python.exe`
 и `.\.venv\Scripts\sunstrike.exe` напрямую. Менять политику системы не нужно.
+
+## ИИ-агенты
+
+В пакет входит [справочник на английском](llms.txt). После установки агент
+может читать его без интернета, доступа к GitHub и запущенного брокера.
+
+```sh
+sunstrike docs                 # список тем
+sunstrike docs queues          # очереди и воркеры
+sunstrike docs api --json      # сигнатуры и признак async
+sunstrike docs --path          # расположение файлов
+sunstrike docs --all           # весь справочник
+```
+
+Если агент не умеет выполнять команды, приложи [llms-full.txt](llms-full.txt).
+Чтобы добавить подсказки в свой проект, из его корня сначала посмотри
+план изменений, затем при необходимости примени его:
+
+```sh
+sunstrike init --ai --dry-run
+sunstrike init --ai
+```
+
+Команда обновляет только свой блок в `AGENTS.md`, `CLAUDE.md` и
+`.github/copilot-instructions.md`. Правило Cursor и [Skill](skills/sunstrike/SKILL.md)
+создаются, только если их ещё нет. Проверь изменения в Git. Поддержка этих
+файлов зависит от агента. Сама установка wheel проект не меняет.
+
+Пример запроса: *Прочитай `sunstrike docs start` и `sunstrike docs queues`.
+Добавь кэш для публичного GET и отдельный JSON-воркер. Проверь MISS, HIT
+и результат обработки задания. Не добавляй внешние сервисы.*
 
 ## Первый запуск
 

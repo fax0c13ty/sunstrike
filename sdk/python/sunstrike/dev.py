@@ -15,6 +15,8 @@ import tempfile
 import threading
 import time
 
+from . import _docs
+from .ai_init import init_ai
 from .discovery import discover_app, discover_frontend
 
 if os.name == "nt":
@@ -376,6 +378,10 @@ def client():
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="sunstrike", description=__doc__)
     modes = parser.add_subparsers(dest="mode", required=True)
+    _docs.add_parser(modes)
+    init = modes.add_parser("init", help="prepare project instructions for coding agents")
+    init.add_argument("--ai", action="store_true", required=True, help="add local Sunstrike guidance")
+    init.add_argument("--dry-run", action="store_true", help="preview changes without writing files")
     dev = modes.add_parser("dev", help="run FastAPI, optionally with Vite and HMR")
     serve = modes.add_parser("serve", help="serve a built SPA through FastAPI without Node")
     for command in (dev, serve):
@@ -401,6 +407,15 @@ def main(argv=None):
                        help="public build output containing index.html")
     serve.set_defaults(reload=False, frontend_port=None, no_frontend=False)
     args = parser.parse_args(argv)
+    if args.mode in {"docs", "init"}:
+        try:
+            if args.mode == "docs":
+                _docs.show(args)
+            else:
+                init_ai(Path.cwd(), dry_run=args.dry_run)
+        except (OSError, RuntimeError, UnicodeError) as exc:
+            parser.error(str(exc))
+        return 0
     command = dev if args.mode == "dev" else serve
     if args.app_dir is not None and not args.app:
         command.error("--app-dir requires an explicit module:app")

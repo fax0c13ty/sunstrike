@@ -1,0 +1,29 @@
+# Sunstrike 1.3.0
+
+> Local FastAPI infrastructure for trusted environments. Use the team's private wheel.
+
+Only cache public read-only GETs. Run queue consumers separately. Jobs may repeat.
+No built-in authentication, TLS or replication. Check the installed API with `sunstrike docs --json`.
+
+## Reference
+
+- [First request and worker](sdk/python/sunstrike/manual/start.md): `sunstrike docs start`
+- [CLI, discovery and configuration](sdk/python/sunstrike/manual/cli.md): `sunstrike docs cli`
+- [FastAPI integration](sdk/python/sunstrike/manual/fastapi.md): `sunstrike docs fastapi`
+- [Shared response and function caching](sdk/python/sunstrike/manual/cache.md): `sunstrike docs cache`
+- [Python storage and raw commands](sdk/python/sunstrike/manual/storage.md): `sunstrike docs storage`
+- [Python queues, leases and tasks](sdk/python/sunstrike/manual/queues.md): `sunstrike docs queues`
+- [Python channel messages and key changes](sdk/python/sunstrike/manual/events.md): `sunstrike docs events`
+- [Static assets](sdk/python/sunstrike/manual/assets.md): `sunstrike docs assets`
+- [HTTP monitoring and broker metrics](sdk/python/sunstrike/manual/monitoring.md): `sunstrike docs monitoring`
+- [Sunstrike recipes](sdk/python/sunstrike/manual/recipes.md): `sunstrike docs recipes`
+- [Troubleshooting Sunstrike](sdk/python/sunstrike/manual/troubleshooting.md): `sunstrike docs troubleshooting`
+- [Command reference](sdk/python/sunstrike/manual/commands.md): `sunstrike docs commands`
+- [TypeScript client for Node.js](sdk/python/sunstrike/manual/typescript.md): `sunstrike docs typescript`
+- [Embedded C++ broker](sdk/python/sunstrike/manual/cpp.md): `sunstrike docs cpp`
+- [Python API signatures](sdk/python/sunstrike/manual/api.md): `sunstrike docs api`
+
+## Agent integration
+
+- [Sunstrike skill](sdk/python/sunstrike/manual/SKILL.md)
+- [Complete manual](llms-full.txt): `sunstrike docs --all`

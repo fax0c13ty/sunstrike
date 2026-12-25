@@ -2,6 +2,11 @@
 
 For `sunstrike dev`, HTTP caching, assets and Studio, see the [FastAPI guide](../../docs/fastapi.md).
 
+Use `sunstrike docs` for the offline [manual](sunstrike/manual/llms.txt) or
+`sunstrike docs api --json` for the SDK contract. The standalone SDK includes
+the manual and `sunstrike init --ai` but not the native executables or Studio.
+Install the full team wheel instead if you want the complete stack.
+
 ## Async client
 
 ```python
