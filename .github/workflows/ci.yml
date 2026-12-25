@@ -23,9 +23,15 @@ jobs:
         run: cmake --build build --parallel
       - name: Test
         run: ctest --test-dir build --output-on-failure
+      - name: Check offline manual and agent setup
+        run: |
+          python -m pip install -e 'sdk/python[fastapi,test]' mypy==2.5.0
+          python docs/generate.py --check
+          python tests/ai_init.py
+          python tests/manual.py
+          python -m mypy --ignore-missing-imports sdk/python/sunstrike
       - name: Test FastAPI and async SDK
         run: |
-          python -m pip install -e 'sdk/python[fastapi,test]'
           python tests/assets.py
           python tests/spa.py
           python tests/fastapi_integration.py

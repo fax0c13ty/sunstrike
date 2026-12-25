@@ -32,6 +32,8 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+      - name: Check packaged reference before building
+        run: python docs/generate.py --check
       - run: python -m pip install cibuildwheel==4.4.0
       # Only executables are native: a single py3-none wheel per platform.
       - run: python -m cibuildwheel --only ${{ matrix.target }} --output-dir wheelhouse

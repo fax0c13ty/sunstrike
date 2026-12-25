@@ -1,7 +1,9 @@
 """Smoke-test the full wheel in a clean venv, outside the source checkout."""
 
 import asyncio
+import json
 import os
+from importlib.metadata import version
 from pathlib import Path
 import re
 import subprocess
@@ -105,11 +107,31 @@ sys.exit(main())
     assert process.returncode == 0, f"{mode} shutdown failed: exit {process.returncode}"
 
 
+def check_agent_tools(launcher, root):
+    def cli(*args):
+        return subprocess.check_output([launcher, *args], cwd=root, timeout=15).decode("utf-8").strip()
+
+    # Run without an app, broker, checkout or project instructions.
+    manual = Path(cli("docs", "--path"))
+    assert (manual.parent / "py.typed").is_file()
+    index = json.loads(cli("docs", "--json"))
+    assert index["version"] == version("sunstrike")
+    assert index["signatures"]["Sunstrike.invalidate"]["async"]
+    assert "X-Sunstrike-Cache" in cli("docs", "cache")
+    assert cli("docs", "--all") == (manual / "llms-full.txt").read_text(encoding="utf-8").strip()
+    assert "AGENTS.md" in cli("init", "--ai", "--dry-run")
+    assert not list(root.iterdir())
+    cli("init", "--ai")
+    assert (root / ".agents/skills/sunstrike/SKILL.md").read_bytes() == (manual / "SKILL.md").read_bytes()
+    assert cli("init", "--ai").count("unchanged") == 5
+
+
 async def main():
     launcher = Path(sys.executable).parent / ("sunstrike.exe" if os.name == "nt" else "sunstrike")
     assert b"serve" in subprocess.check_output([launcher, "--help"], timeout=10)
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
+        check_agent_tools(launcher, root)
         (root / "backend/app").mkdir(parents=True)
         (root / "backend/app/main.py").write_text(APP)
         await run(root, "dev")
