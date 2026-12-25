@@ -3,16 +3,19 @@
 import json
 import logging
 import time
+from os import PathLike
+from typing import Callable, Literal, TypeVar
 
 from fastapi import FastAPI, Request
 from starlette.background import BackgroundTask
 from starlette.responses import Response
 
 from .assets import Assets
-from .async_broker import AsyncBroker
+from .async_broker import AsyncBroker, _Payload
 from .cache import Cache, Policy
 
 logger = logging.getLogger(__name__)
+_Endpoint = TypeVar("_Endpoint", bound=Callable[..., object])
 _skip_headers = {
     "authorization", "cookie", "proxy-authorization", "x-api-key", "range",
     "cache-control", "pragma", "if-none-match", "if-modified-since", "if-match",
@@ -90,8 +93,15 @@ class _Monitor:
 
 
 class Sunstrike:
-    def __init__(self, app: FastAPI, *, profile="hackathon", namespace=None,
-                 broker=None, monitor=True, wait=2.0, lease="15s"):
+    """Attach caching and optional monitoring before registering FastAPI routes.
+
+    The namespace scopes cached results, not raw broker keys. Supply a broker
+    to manage its lifetime yourself.
+    """
+
+    def __init__(self, app: FastAPI, *, profile: Literal["hackathon", "development"] = "hackathon",
+                 namespace: str | None = None, broker: AsyncBroker | None = None,
+                 monitor: bool = True, wait: float = 2.0, lease: str = "15s") -> None:
         if profile not in {"hackathon", "development"}:
             raise ValueError("Expected hackathon or development")
         if hasattr(app.state, "sunstrike"):
@@ -110,7 +120,7 @@ class Sunstrike:
 
         # Wrap FastAPI's validated Response rather than replacing the endpoint
         # signature or serializing a Pydantic object twice.
-        class CachedRoute(app.router.route_class):
+        class CachedRoute(app.router.route_class):  # type: ignore[name-defined]  # Dynamic user route class.
             def get_route_handler(route):
                 handler = super().get_route_handler()
                 policy = getattr(route.endpoint, "__sunstrike_policy__", None)
@@ -135,34 +145,49 @@ class Sunstrike:
         app.router.route_class = CachedRoute
 
     async def get(self, key: str) -> str | None:
+        """Return the UTF-8 value or None if the key is missing."""
         return await self.broker.get(key)
 
-    async def set(self, key: str, value: str, ttl: str | None = None, *, nx=False) -> bool:
+    async def set(self, key: str, value: str, ttl: str | None = None, *, nx: bool = False) -> bool:
+        """Store a value, returning False if nx prevents an overwrite."""
         return await self.broker.set(key, value, ttl=ttl, nx=nx)
 
     async def delete(self, key: str) -> int:
+        """Delete the key and return 1 if it existed, otherwise 0."""
         return await self.broker.delete(key)
 
     async def incr(self, key: str, amount: int = 1) -> int:
+        """Add to a counter and return its new value, starting from zero."""
         return await self.broker.incr(key, amount)
 
     async def expire(self, key: str, ttl: str | int) -> int:
+        """Set expiry as a duration or integer seconds and return 0 if absent."""
         return await self.broker.expire(key, ttl)
 
-    async def enqueue(self, queue: str, payload, delay: str | None = None) -> int:
+    async def enqueue(self, queue: str, payload: _Payload, delay: str | None = None) -> int:
+        """Queue a JSON-encoded payload and return the job ID."""
         return await self.broker.enqueue(queue, payload, delay)
 
     async def publish(self, channel: str, message: str) -> int:
+        """Publish to a literal channel and count subscribers accepting delivery."""
         return await self.broker.publish(channel, message)
 
-    def cache(self, ttl="1m", *, stale=None, tag=None):
+    def cache(self, ttl: str = "1m", *, stale: str | None = None,
+              tag: str | None = None) -> Callable[[_Endpoint], _Endpoint]:
+        """Cache public, side-effect-free GET responses. Place below @app.get.
+
+        Set stale to serve expired responses during refresh and tag to group
+        entries for invalidation.
+        """
         def decorate(fn):
             fn.__sunstrike_policy__ = Policy.create(
                 ttl, stale, tag or f"{fn.__module__}.{fn.__qualname__}")
             return fn
         return decorate
 
-    def static(self, path, *, directory, cache_ttl=None, compress=True):
+    def static(self, path: str, *, directory: str | PathLike[str],
+               cache_ttl: str | int | None = None, compress: bool = True) -> None:
+        """Mount a public directory with optional compression and browser caching."""
         if cache_ttl is None:
             cache_ttl = "7d" if self.profile == "hackathon" else 0
         self.app.mount(path, Assets(directory=directory, cache_ttl=cache_ttl, compress=compress))

@@ -79,13 +79,14 @@ class Assets(StaticFiles):
     text-like files on demand. Only dynamic Brotli needs the brotli package.
     """
 
-    def __init__(self, directory: str | os.PathLike, *, cache_ttl: str | int = "7d",
-                 compress: bool = True):
+    def __init__(self, directory: str | os.PathLike[str], *, cache_ttl: str | int = "7d",
+                 compress: bool = True) -> None:
         super().__init__(directory=directory)
         self.cache_ttl = _seconds(cache_ttl)
         self.compress = compress
 
     async def get_response(self, path: str, scope: Scope) -> Response:
+        """Serve the negotiated representation with cache headers and validators."""
         request = Headers(scope=scope)
         # Let StaticFiles resolve and validate the source, but defer validators
         # until we know which representation the client will receive.
@@ -125,6 +126,7 @@ class Assets(StaticFiles):
     def _select(self, path: str, source: FileResponse, choices: list[str]) -> Response:
         """Run all sidecar filesystem work and compression in a worker thread."""
         info = source.stat_result
+        assert info is not None  # Starlette StaticFiles supplies the resolved stat.
         mime = source.headers["content-type"].split(";")[0]
         dynamic = (512 <= info.st_size <= _MAX_DYNAMIC and
                    (mime.startswith("text/") or mime in _COMPRESSIBLE))

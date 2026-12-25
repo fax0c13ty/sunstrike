@@ -9,9 +9,15 @@ import secrets
 import time
 from dataclasses import dataclass
 from functools import wraps
+from typing import Any, Callable, Coroutine, Literal, TypeVar
+
+from .async_broker import AsyncBroker, _Payload
+
+_AsyncFunction = TypeVar("_AsyncFunction", bound=Callable[..., Coroutine[Any, Any, Any]])
 
 
 def milliseconds(text: str) -> int:
+    """Parse a positive cache duration of at most 365 days."""
     match = re.fullmatch(r"([1-9][0-9]{0,10})(ms|s|m|h|d)", text)
     if not match:
         raise ValueError("Expected a duration such as 250ms, 30s or 5m")
@@ -22,19 +28,23 @@ def milliseconds(text: str) -> int:
     return value
 
 
-def digest(parts) -> str:
+def digest(parts: _Payload) -> str:
+    """Hash a JSON-serialisable cache identity."""
     data = json.dumps(parts, separators=(",", ":"), allow_nan=False).encode()
     return hashlib.sha256(data).hexdigest()
 
 
 @dataclass(frozen=True)
 class Policy:
+    """Fresh and stale lifetimes in milliseconds plus an invalidation tag."""
+
     ttl: int
     stale: int
     tag: str
 
     @classmethod
-    def create(cls, ttl, stale, tag):
+    def create(cls, ttl: str, stale: str | None, tag: str) -> "Policy":
+        """Parse both durations and validate the combined lifetime."""
         policy = cls(milliseconds(ttl), milliseconds(stale) if stale is not None else 0, tag)
         if policy.ttl + policy.stale > 365 * 86400000:
             raise ValueError("TTL plus stale window exceeds 365 days")
@@ -43,27 +53,34 @@ class Policy:
 
 @dataclass
 class Lookup:
-    state: str
+    """Cache result with an optional lease token for the refresh owner."""
+
+    state: Literal["HIT", "MISS", "STALE", "BYPASS"]
     value: bytes | None = None
     key: str = ""
     token: str = ""
 
 
 class Cache:
-    def __init__(self, broker, namespace, *, wait=2.0, lease="15s"):
+    """Coordinate cached results and refresh leases across workers."""
+
+    def __init__(self, broker: AsyncBroker, namespace: _Payload, *,
+                 wait: float = 2.0, lease: str = "15s") -> None:
         self.broker = broker
         self.prefix = "__sun:" + digest(namespace) + ":"
         self.wait = wait
         self.lease = f"{milliseconds(lease)}ms"
 
-    def generation(self, tag):
+    def generation(self, tag: str) -> str:
+        """Return the broker key holding the tag's current generation."""
         return self.prefix + "tag:" + digest(tag)
 
-    async def invalidate(self, tag: str):
+    async def invalidate(self, tag: str) -> None:
         """Rotate the tag so concurrent older computations cannot repopulate it."""
         await self.broker.command("SET", self.generation(tag), secrets.token_hex(16))
 
-    async def lookup(self, policy, identity):
+    async def lookup(self, policy: Policy, identity: _Payload) -> Lookup:
+        """Look up a value and try to lease a missing or stale entry."""
         command = self.broker.command
         try:
             tag = self.generation(policy.tag)
@@ -103,7 +120,8 @@ class Cache:
         except Exception:
             return Lookup("BYPASS")
 
-    async def finish(self, slot, policy, data=None):
+    async def finish(self, slot: Lookup, policy: Policy, data: bytes | None = None) -> None:
+        """Store eligible data and release the lease if still owned."""
         if not slot.token:
             return
         lock = slot.key + ":lock"
@@ -119,8 +137,8 @@ class Cache:
             # The lease itself expires if the broker cannot be reached.
             pass
 
-    def memoize(self, ttl="1m", *, tag=None):
-        """For pure async functions accepting and returning JSON data."""
+    def memoize(self, ttl: str = "1m", *, tag: str | None = None) -> Callable[[_AsyncFunction], _AsyncFunction]:
+        """Cache a pure async function with JSON-native arguments and results."""
         def decorate(fn):
             if not inspect.iscoroutinefunction(fn):
                 raise TypeError("memoize requires an async function")
