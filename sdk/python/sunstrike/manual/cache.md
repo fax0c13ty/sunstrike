@@ -69,6 +69,10 @@ Accept-Encoding and Origin. Other custom identity headers do not vary the key.
   Cache-Control containing `private`, `no-store`, `no-cache` or `max-age=0`
   prevents storage. Other max-age values do not set the broker TTL.
 
+If an entry cannot be decoded, the reader conditionally removes only the
+bytes it read. A concurrent replacement wins. The reader checks again once
+and uses normal miss coordination; persistent decode errors bypass caching.
+
 ## Memoization
 
 ```python
@@ -84,11 +88,11 @@ async def total(prices: list[int]) -> int:
 ```
 
 Sync functions raise `TypeError` at decoration. Use JSON-native arguments
-and results with finite numbers and string object keys. Hits decode JSON
-(tuples become lists). Unsupported inputs can bypass lookup; unserialisable
-results are returned uncached. Keys distinguish qualified function names,
-positional arguments and sorted keyword pairs; omitted defaults and explicit
-arguments can differ.
+and results with finite numbers and string object keys. Unsupported inputs
+(including tuples) skip lookup; unsupported results are returned uncached.
+Keys distinguish qualified function names, positional arguments and the
+order of keyword arguments. Omitted defaults and explicit arguments can differ.
+The new key format ignores memoized results from 1.3.0; they expire naturally.
 
 Both caches skip encoded payloads over 1 MiB minus 1 KiB, including HTTP
 header metadata. Internal `__sun:` keys count towards storage even when

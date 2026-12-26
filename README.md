@@ -141,6 +141,22 @@ Look for `X-Sunstrike-Cache: MISS`, then `HIT`. Studio reports requests,
 latency percentiles, errors and cache outcomes over the last minute. Press
 `Ctrl+C` in the first terminal to stop the stack.
 
+### Recover from a process exit
+
+```sh
+sunstrike dev --data-dir ./sunstrike-data --workers 2
+# In a second terminal:
+sunstrike doctor
+```
+
+After startup, the launcher restarts a failed broker, Uvicorn, Studio or Vite
+on its original port. The default is five attempts per service with backoff.
+Set `--restart-limit 0` to opt out. Without `--data-dir`, a replacement
+broker starts empty. This is not failover to a second machine.
+Use `sunstrike doctor --health-path /health --json` if your app implements a
+read-only readiness route. See `sunstrike docs cli` for custom ports and
+restart limits. Start queue consumers separately and make jobs idempotent.
+
 ### Try React and TypeScript
 
 With the Python environment active and the previous stack stopped, install
@@ -313,11 +329,16 @@ python -m pip install -e 'sdk/python[fastapi,test]'
 python tests/assets.py
 python tests/spa.py
 python tests/fastapi_integration.py
+python tests/memoize.py
+python tests/stability.py --seconds 60
 python tests/dev_stack.py
 ```
 
 After installing and building the sample frontend, run `python tests/fullstack.py`
 for real Vite, HTTP and WebSocket proxy, static serving and shutdown checks.
+The stability check starts a disposable broker and verifies delivery,
+acknowledgements, counters and cleanup while clients reconnect. It does
+not guarantee exactly-once delivery after a failure.
 
 ## Scope
 

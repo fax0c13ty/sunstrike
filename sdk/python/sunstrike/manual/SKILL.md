@@ -20,6 +20,9 @@ processes. Prefer the installed manual over assumptions based on Redis:
   on the actual client before suggesting code.
 - For requested project setup, preview `sunstrike init --ai --dry-run`.
   Review existing instructions before applying `sunstrike init --ai`.
+- For running stacks use `sunstrike doctor --json` with actual ports. Add
+  `--health-path /health` only if the app defines that read-only route.
+  Service restarts do not preserve in-memory data. See `sunstrike docs cli`.
 
 ## Wire up a local app
 

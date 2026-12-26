@@ -13,6 +13,9 @@ This is a naming convention, not access control.
   socket; otherwise use TCP (`host` defaults to `127.0.0.1`). If neither
   path nor port is supplied, resolution is `SUNSTRIKE_SOCKET`, then
   `SUNSTRIKE_PORT`, then port 6380. `await close()` is final.
+  The pool skips connections already known to be closed before sending.
+  A disconnect during a command can still raise an error: writes are never
+  retried automatically because the broker might have applied them already.
 
 ## Values and deadlines
 

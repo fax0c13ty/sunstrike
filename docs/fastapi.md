@@ -34,8 +34,12 @@ behavior: pass `--frontend` to run the frontend too.
 
 Use `--reload` with a single worker. `--data-dir` and `--max-bytes` are
 passed to the broker. Stop with `Ctrl+C`. If the broker exits after startup,
-the supervisor keeps the app running without caching; restart the stack to
-restore service. Queue and storage calls still report connection errors.
+the supervisor keeps the app running without caching while it restarts the
+broker on the same port. Queue and storage calls can still report errors.
+Without `--data-dir` the replacement broker starts empty. After startup each
+managed service has its own restart budget (`--restart-limit 5` by default).
+The first retry is after one second. Use `sunstrike doctor --json` to check
+the running stack and `sunstrike docs cli` for backoff and recovery details.
 `--workers` counts HTTP processes, not background job consumers.
 
 Once the broker starts, `dev` and `serve` wait up to 30 seconds for the
@@ -69,7 +73,8 @@ children on `Ctrl+C`. It does not install packages or edit your config.
 - Use `--api-prefix /backend/v1` to select a different prefix. This does
   not register or rename FastAPI endpoints. Without an existing rewrite
   the prefix is preserved. An existing matching proxy is retargeted in
-  memory, preserving options such as `rewrite`. Check overlapping custom
+  memory, including `/api/` and `^/api/` for the default prefix, preserving
+  options such as `rewrite`. Check overlapping custom
   regexes, proxy ordering, and plugins that override server settings.
 - `--reload` controls Python reload only. Vite runs HMR independently.
   With multiple HTTP workers omit `--reload`. Without `--frontend`, `dev`
@@ -153,7 +158,9 @@ async def total(prices: list[int]) -> int:
     return sum(prices)
 ```
 
-Use JSON-native inputs and results. Both decorators still accept `ttl=`. Inside
+Keyword order is part of the key. Use JSON-native inputs and results: tuples,
+non-string dictionary keys and non-finite floats bypass memoization rather
+than changing type on a hit. Both decorators still accept `ttl=`. Inside
 an async handler you can call the most common operations directly:
 
 ```python

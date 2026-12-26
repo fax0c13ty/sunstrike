@@ -32,6 +32,9 @@ Frontend discovery only runs with no positional app. It checks `frontend`,
 `web`, `client` and the current directory for a package.json declaring
 Vite in dependencies or devDependencies. In `serve` it uses that project's
 `dist`. Specify both app and frontend when overriding detection.
+In dev, Vite proxy rules such as `/api`, `/api/` and `^/api/` follow the
+selected backend port and keep their rewrite options. Put more specific
+rules before the general proxy. Serve does not run Vite rewrites.
 
 ## Options
 
@@ -42,7 +45,8 @@ Vite in dependencies or devDependencies. In `serve` it uses that project's
 | `--broker-port N` | Loopback TCP, default 6380. |
 | `--dashboard-port N`, `--no-dashboard` | Studio on 8080 or disabled. |
 | `--workers N` | Positive Uvicorn process count, default 1. Not queue workers. |
-| `--startup-timeout SECONDS` | Positive integer, default 30, for HTTP listeners after broker startup. Not a business health check. |
+| `--startup-timeout SECONDS` | Positive integer, default 30 per phase: broker READY, then HTTP listeners. Also bounds each replacement. |
+| `--restart-limit N` | Attempts per managed service after startup, default 5. Set 0 to disable. |
 | `--binary PATH` | Native broker executable. Overrides `SUNSTRIKE_BINARY`. |
 | `--data-dir DIR` | Dedicated persistence directory, one process at a time. Off by default. |
 | `--max-bytes N` | Logical budget, 0 for unlimited. LRU can evict KV, not queued jobs. Not an RSS cap. |
@@ -68,6 +72,42 @@ sunstrike-cli HELP
 
 No arguments opens an interactive session. `sunstrike docs commands` covers
 wire replies, persistence, memory and protocol limits.
+
+## Recovery and readiness
+
+```sh
+sunstrike dev --data-dir ./sunstrike-data --workers 2
+# In a second terminal:
+sunstrike doctor
+sunstrike doctor --health-path /health --json
+```
+
+After initial readiness, a managed broker, Uvicorn, Studio or Vite process
+that exits is restarted independently on its original address. Backoff starts
+at 1 second, doubles to a maximum of 30 seconds and resets after 60 seconds
+of continuous readiness. Initial startup errors and intentional shutdown do
+not trigger retries. Restarting Uvicorn runs application startup again.
+External job workers and the supervisor itself need separate supervision.
+
+After retries run out, Uvicorn failure stops the stack with a nonzero status.
+Other exhausted services remain offline until you restart the stack. With
+`--restart-limit 0` any non-broker exit stops the stack. An unavailable
+broker bypasses caching, not direct storage or queue calls. A new in-memory
+broker starts **empty**. Use a dedicated `--data-dir` from the first launch
+for journal recovery. Fix missing storage or restore a backup rather than
+switching to a fresh directory. Clients must reconnect after disconnects;
+do not blindly retry writes. There is no cross-host failover.
+
+`doctor` checks only loopback, in parallel with a two-second deadline per
+service. Pass the printed `--port`, `--broker-port`, `--dashboard-port`
+if non-default, or `--no-dashboard` to omit Studio. Add `--frontend-port 5173`
+to include Vite. Broker PING and STATS report connectivity and persistence.
+The default app check accepts HTTP 2xx through 4xx on HEAD / (including
+404 and 405); it tests responsiveness, not business readiness. For a strict
+check, supply a read-only `--health-path` returning 2xx on GET. Studio and
+Vite must return 2xx on GET /. No redirects are followed. Exit status is 0
+when all selected checks pass, 1 on failure. JSON includes `ok` and `checks`.
+Diagnostics do not terminate a live but slow process.
 
 ## Offline docs and project instructions
 

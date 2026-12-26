@@ -18,6 +18,15 @@
   point it at build output containing `index.html`, never the source tree.
   Match `--api-prefix` to both the browser URL and the FastAPI route.
 
+## A running service went offline
+
+Run `sunstrike doctor --json` against the actual ports printed at startup.
+See `sunstrike docs cli` for strict application readiness checks. Inspect
+the first child error before the restart messages. If the restart limit
+is reached, fix the cause and restart the stack with the original data
+directory. A new in-memory broker reporting OK does not imply old data
+survived. Check any external queue consumers and subscriptions separately.
+
 ## No cache hit
 
 Repeat `curl -i http://127.0.0.1:8000/api/items` against your own cached
