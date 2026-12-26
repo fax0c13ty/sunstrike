@@ -25,5 +25,7 @@ __pycache__/
 /.playwright-cli/
 /output/playwright/
 /sunstrike-data/
+.sunstrike/
+/examples/safe-update/*.db*
 /examples/frontend/node_modules/
 /examples/frontend/dist/
