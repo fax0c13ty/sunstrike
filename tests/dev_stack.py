@@ -256,14 +256,19 @@ async def verify():
     # Redirected Windows consoles can have a legacy encoding even on modern Python.
     async with stack(options=("--workers", "2"), env={"PYTHONIOENCODING": "cp1252"}) as addresses:
         async with httpx.AsyncClient(base_url=addresses["App"], timeout=5, trust_env=False) as api:
+            # Uvicorn distributes connections, not requests. A keep-alive pool
+            # opened before the second worker is ready can stay on one PID.
             workers = set()
-            for _ in range(10):
-                checks = await asyncio.gather(*[api.get("/health") for _ in range(12)])
-                workers.update(r.json()["worker_pid"] for r in checks)
-                if len(workers) == 2:
-                    break
-                await asyncio.sleep(0.2)
-            assert len(workers) == 2, workers
+            loop = asyncio.get_running_loop()
+            deadline = loop.time() + 10
+            while len(workers) < 2 and loop.time() < deadline:
+                checks = await asyncio.gather(*(
+                    api.get("/health", headers={"Connection": "close"}) for _ in range(12)
+                ))
+                workers.update(r.raise_for_status().json()["worker_pid"] for r in checks)
+                if len(workers) < 2:
+                    await asyncio.sleep(0.1)
+            assert len(workers) == 2, f"Expected two serving Uvicorn workers, observed PIDs: {workers}"
             results = await asyncio.gather(*[api.get("/products") for _ in range(40)])
             outcomes = [r.headers["x-sunstrike-cache"] for r in results]
             assert outcomes.count("MISS") == 1 and outcomes.count("HIT") == 39, outcomes
