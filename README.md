@@ -18,6 +18,7 @@ sunstrike dev
 | Move slow work out of a request | [`await sun.enqueue("render", job)` and a worker](#run-a-worker) |
 | Find slow endpoints and check cache hits | [Sunstrike Studio](dashboard/) |
 | Demo a built SPA without a Node server | [`sunstrike serve`](#try-react-and-typescript) |
+| Update a live schema without replacing the database | [Reviewed migrations and rollback](#updating-a-live-application) |
 
 Underneath is a [C++20 broker](#standalone-broker) with expiring keys, leased
 queues and pub/sub. Use it directly from [Python](sdk/python/),
@@ -81,7 +82,29 @@ sunstrike dev
 
 Open [your API](http://127.0.0.1:8000/api/products), [Swagger](http://127.0.0.1:8000/docs)
 and [Studio](http://127.0.0.1:8080). If the project includes an installed Vite
-frontend, open [the frontend](http://127.0.0.1:5173). `Ctrl+C` stops the stack.
+frontend, open [the frontend](http://127.0.0.1:5173). Press `Ctrl+C` or run
+`sunstrike stop` in another terminal from the same project directory.
+If multiple stacks are running there, use `sunstrike stop --port 8000`
+with the selected app's actual FastAPI port.
+
+## Background mode
+
+Start from the project directory. `-d` waits for the services to start,
+then returns the terminal. Use `sunstrike serve -d` for a built SPA.
+
+```sh
+sunstrike dev -d
+sunstrike status       # process IDs, ports and uptime
+sunstrike ps           # all local stacks for this user
+sunstrike logs -f      # Ctrl+C stops following, not the app
+sunstrike restart      # restart Uvicorn, Studio and Vite, not the broker
+sunstrike stop
+```
+
+`restart` briefly interrupts requests. It reuses the original settings
+and keeps the broker running, including in-memory queues and cached data.
+`stop` ends the whole stack. Start with `--data-dir ./sunstrike-data` to
+retain broker state across stops. See `sunstrike docs cli` for details.
 
 ## AI agents
 
@@ -231,6 +254,15 @@ only after the handler returns successfully. If it exits early, the job becomes
 available again after its lease. **A job can run more than once.** Use a stable
 job ID and make external side effects idempotent.
 
+For a continuous consumer, put a sync or async `render(job)` function in
+`tasks.py` and run `sunstrike worker tasks:render render --broker-port 6380`.
+Workers renew live leases, retry reported failures after 1, 2 and 4 seconds,
+then transfer the original payload to `render:dead`. Use `--retries 0` to
+skip retries. `once=True` preserves exception propagation unless retries
+are explicit. `deduplication_key="poster:42"` on `enqueue` suppresses
+duplicate submissions while the job is outstanding, not after ACK.
+See `sunstrike docs queues` for raw delivery and failure semantics.
+
 To see changes as they happen, run `./build/sunstrike-cli WATCH demo/` in
 another terminal before running the example. Use `Ctrl+C` to stop watching.
 
@@ -268,10 +300,15 @@ Use the same directory on restart. Only one process can own it. `SAVE` creates
 a checkpoint. Unacknowledged jobs are ready for redelivery after recovery;
 previous receipts no longer work. TTLs and delayed jobs account for downtime.
 
-Each mutation serializes the current state and synchronously commits a
-checksummed binary delta when smaller, otherwise a full image. This reduces
-disk writes for localized edits, but serialization and comparison still scale
-with dataset size and block the event loop. Use it for small datasets.
+Writes synchronously commit checksummed operations rather than serializing
+all resident data. Checkpoints still block the broker during recovery, `SAVE`,
+graceful shutdown and journal rotation at 16 MiB. Use `--max-clients 256`
+to raise the default limit of 128 connections on the server, `dev` or `serve`.
+
+**Before upgrading to 1.6**, stop the old broker and copy its entire data
+directory. Startup reads previous images and deltas, then writes a new
+snapshot that older binaries cannot read. Test on a copy first. Update
+the broker before enabling new worker commands.
 
 The memory budget evicts least-recently-used KV entries, never queued jobs.
 Writes that cannot fit return an error. The budget is not a process RSS limit.
@@ -339,6 +376,46 @@ for real Vite, HTTP and WebSocket proxy, static serving and shutdown checks.
 The stability check starts a disposable broker and verifies delivery,
 acknowledgements, counters and cleanup while clients reconnect. It does
 not guarantee exactly-once delivery after a failure.
+
+## Updating a live application
+
+The database tools are optional. Install the **actual wheel path** with
+an extra, e.g. `python -m pip install './wheel/NAME.whl[db]'` for SQLite
+or `[postgres]` for PostgreSQL. PostgreSQL also needs `pg_dump` and
+`pg_restore`. Try the [working FastAPI example](examples/safe-update/README.md)
+on a fresh local database before using these commands on a server.
+
+```sh
+# Development only, with DATABASE_URL pointing at your development database
+sunstrike db init --metadata models:Base.metadata
+sunstrike db makemigrations "add nullable display name"
+sunstrike db plan
+```
+
+Commit the reviewed migrations, not database files. On staging, then on the
+target host, confirm the database and replace `REV` and `DIGEST` with the
+values you reviewed. Add `--create` only to initialize a new SQLite file.
+
+```sh
+sunstrike db current
+sunstrike db plan
+sunstrike db migrate --revision REV --digest DIGEST
+sunstrike backup list
+```
+
+The CLI blocks unsupported or destructive upgrades, backs up the SQL
+database and verifies the copy before applying eligible changes. SQLite
+also rehearses on a restored copy. PostgreSQL archive readability is not
+a restore test. Keep independent off-host backups and test restoring them.
+
+For prepared blue-green releases, `sunstrike deploy green --port 8002 --dry-run`
+checks the candidate. Remove `--dry-run` to call your configured proxy hook.
+`sunstrike rollback` switches back only to a healthy, compatible process.
+It **does not restore the old database**: new writes stay in place. Your
+process manager and proxy must keep both services running and drain requests.
+See [database operations](sdk/python/sunstrike/manual/database.md) and
+[release setup](sdk/python/sunstrike/manual/deploy.md), also available
+offline with `sunstrike docs database` and `sunstrike docs deploy`.
 
 ## Scope
 

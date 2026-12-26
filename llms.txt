@@ -1,4 +1,4 @@
-# Sunstrike 1.4.0
+# Sunstrike 1.6.0
 
 > Local FastAPI infrastructure for trusted environments. Use the team's private wheel.
 
@@ -16,6 +16,8 @@ No built-in authentication, TLS or replication. Check the installed API with `su
 - [Python channel messages and key changes](sdk/python/sunstrike/manual/events.md): `sunstrike docs events`
 - [Static assets](sdk/python/sunstrike/manual/assets.md): `sunstrike docs assets`
 - [HTTP monitoring and broker metrics](sdk/python/sunstrike/manual/monitoring.md): `sunstrike docs monitoring`
+- [Reviewed schema changes and SQL backups](sdk/python/sunstrike/manual/database.md): `sunstrike docs database`
+- [Blue-green traffic switches and code-only rollback](sdk/python/sunstrike/manual/deploy.md): `sunstrike docs deploy`
 - [Sunstrike recipes](sdk/python/sunstrike/manual/recipes.md): `sunstrike docs recipes`
 - [Troubleshooting Sunstrike](sdk/python/sunstrike/manual/troubleshooting.md): `sunstrike docs troubleshooting`
 - [Command reference](sdk/python/sunstrike/manual/commands.md): `sunstrike docs commands`

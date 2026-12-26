@@ -9,6 +9,13 @@ sunstrike dev --no-frontend   # FastAPI, broker and Studio only
 sunstrike serve               # serve a built frontend from dist/
 ```
 
+Use `sunstrike dev -d` or `sunstrike serve -d` to release the terminal
+after startup. From the same directory run `sunstrike status`,
+`sunstrike logs -f`, `sunstrike restart` or `sunstrike stop`.
+`sunstrike ps` lists all your local stacks. Restarting keeps the broker
+running but briefly interrupts HTTP traffic. These are local controls,
+not a production process manager. See `sunstrike docs cli`.
+
 Without an explicit target, Sunstrike reads `[tool.fastapi].entrypoint` from
 `pyproject.toml` first. Otherwise it looks for `FastAPI()` assignments in
 `main.py`, `app.py`, `app/main.py`, `api.py` and `api/main.py` under the
@@ -32,8 +39,10 @@ behavior: pass `--frontend` to run the frontend too.
 | Sunstrike Studio | `127.0.0.1:8080` | `--dashboard-port` or `--no-dashboard` |
 | Shared broker | `127.0.0.1:6380` plus a private Unix socket on macOS/Linux | `--broker-port`, `--binary` |
 
-Use `--reload` with a single worker. `--data-dir` and `--max-bytes` are
-passed to the broker. Stop with `Ctrl+C`. If the broker exits after startup,
+Use `--reload` with a single worker. `--data-dir`, `--max-clients` and `--max-bytes` are
+passed to the broker. Stop with `Ctrl+C` or run `sunstrike stop` in another
+terminal from the launch directory. Use `sunstrike stop --port 8000` to
+select one stack by its actual app port. If the broker exits after startup,
 the supervisor keeps the app running without caching while it restarts the
 broker on the same port. Queue and storage calls can still report errors.
 Without `--data-dir` the replacement broker starts empty. After startup each
@@ -41,6 +50,8 @@ managed service has its own restart budget (`--restart-limit 5` by default).
 The first retry is after one second. Use `sunstrike doctor --json` to check
 the running stack and `sunstrike docs cli` for backoff and recovery details.
 `--workers` counts HTTP processes, not background job consumers.
+Run `sunstrike worker tasks:render render` separately for a sync or async
+`render(job)` function. See `sunstrike docs queues` for retries and lease renewal.
 
 Once the broker starts, `dev` and `serve` wait up to 30 seconds for the
 HTTP listeners. If a cold start takes longer, use `--startup-timeout 60`.
@@ -133,7 +144,9 @@ Invalidation itself raises if the broker is unreachable.
   computations; this is not an exactly-once guarantee.
 - `STALE`: during the optional stale window, one request refreshes the entry
   after sending the old body. Other workers may serve the same stale response.
-- `BYPASS`: unavailable broker or unsuitable response. Ineligible requests
+- `BYPASS`: unavailable broker, rejected cache write or unsuitable response.
+  Waiters follow only one lease. If the owner produced no stored response,
+  they run uncached instead of queuing behind each other. Ineligible requests
   bypass the cache entirely and may omit `X-Sunstrike-Cache`.
 
 **Only decorate public, side-effect-free GET handlers.** Keys include the app

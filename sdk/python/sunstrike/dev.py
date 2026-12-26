@@ -1,8 +1,11 @@
 """Run a local Sunstrike broker, FastAPI, Studio and an optional frontend."""
 
 import argparse
+import asyncio
 from dataclasses import dataclass
 import errno
+import importlib
+import inspect
 import os
 from pathlib import Path
 import re
@@ -17,7 +20,7 @@ import tempfile
 import threading
 import time
 
-from . import _docs, _doctor
+from . import AsyncBroker, Broker, _docs, _doctor, _ops, _stacks
 from .ai_init import init_ai
 from .discovery import discover_app, discover_frontend
 
@@ -107,13 +110,20 @@ class _Supervisor:
         self.stopping = False
         self.ready = False
         self.closed = set()
+        self.registration = None
+        self.startup = None
+
+    def report(self, message, *, file=None):
+        if self.registration:
+            self.registration.record((message + "\n").encode("utf-8", errors="replace"))
+        print(message, file=file, flush=True)
 
     def stop(self, signum, frame):
         # Do not interrupt Popen between spawning and recording a child.
         self.stopping = True
 
     def check(self):
-        if self.stopping:
+        if self.stopping or (self.registration and self.registration.requested()):
             raise _Shutdown
         if self.ready:
             return  # supervise() handles exits independently after initial startup.
@@ -130,10 +140,16 @@ class _Supervisor:
             kwargs["start_new_session"] = True
         # A supervisor control pipe may already have a blocking reader on Windows.
         # None of the managed services are interactive.
-        child = subprocess.Popen(command, stdin=subprocess.DEVNULL, **kwargs)
+        capture = {}
+        if self.registration:
+            capture = {"stderr": subprocess.PIPE} if name == "broker" else {
+                "stdout": subprocess.PIPE, "stderr": subprocess.STDOUT}
+        child = subprocess.Popen(command, stdin=subprocess.DEVNULL, **capture, **kwargs)
         self.closed.discard(name)
         self.children[name] = child
         self.commands[name] = (command, kwargs)
+        if self.registration:
+            self.registration.capture(name, child.stderr if name == "broker" else child.stdout)
         return child
 
     @staticmethod
@@ -168,22 +184,21 @@ class _Supervisor:
             print(line.decode(errors="replace"), flush=True)
         raise RuntimeError("timed out waiting for broker READY")
 
-    @staticmethod
-    def _schedule(name, state, status, limit, persistent):
+    def _schedule(self, name, state, status, limit, persistent):
         if name == "broker":
             storage = "persistence enabled" if persistent else "in-memory state lost"
-            print(f"Broker offline; HTTP cache bypassed; {storage}.", file=sys.stderr, flush=True)
+            self.report(f"Broker offline; HTTP cache bypassed; {storage}.", file=sys.stderr)
         if state.attempts >= limit:
             message = f"{name} offline (status {status}); restart limit reached"
             if name == "uvicorn" or (not limit and name != "broker"):
                 raise RuntimeError(message)
-            print(message + ". Restart the stack to recover.", file=sys.stderr, flush=True)
+            self.report(message + ". Restart the stack to recover.", file=sys.stderr)
             state.disabled = True
             return
         delay = min(30, 2 ** min(state.attempts, 5))
         state.retry_at = time.monotonic() + delay
-        print(f"{name} exited (status {status}); retry {state.attempts + 1}/"
-              f"{limit} in {delay}s", file=sys.stderr, flush=True)
+        self.report(f"{name} exited (status {status}); retry {state.attempts + 1}/"
+                    f"{limit} in {delay}s", file=sys.stderr)
 
     @staticmethod
     def _listening(port):
@@ -204,6 +219,33 @@ class _Supervisor:
                 return node
         return None
 
+    def restart(self, states, ports, timeout):
+        registration = self.registration
+        registration.update("restarting", self.children)
+        self.report("Restarting application services; keeping the broker running.")
+        error = None
+        names = [name for name in self.children if name != "broker"]
+        try:
+            for name in reversed(names):
+                self._close_child(name, self.children[name])
+            for name in names:
+                _http_port(ports[name], f"{name} port")
+                command, kwargs = self.commands[name]
+                self.start(name, command, **kwargs)
+                states[name] = _Recovery()
+            self.wait_http({name: ports[name] for name in names}, timeout, restarting=True)
+        except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
+            # A bad code edit must not take the broker and its in-memory data down.
+            error = f"Restart failed: {exc}. Fix the app and retry sunstrike restart."
+            self.report(error, file=sys.stderr)
+            for name in names:
+                self._close_child(name, self.children[name])
+                states[name].disabled = True
+        offline = {name for name, state in states.items() if state.disabled}
+        registration.update("degraded" if offline else "running", self.children, offline,
+                            generation=registration.info["generation"] + 1, error=error)
+        registration.restart.unlink(missing_ok=True)
+
     def supervise(self, args, endpoints, port, path):
         """Restart only failed services, keeping the other listeners available."""
         ports = {"uvicorn": endpoints["App"], "dashboard": endpoints.get("Dashboard"),
@@ -220,6 +262,8 @@ class _Supervisor:
         self.ready = True
         while True:
             self.check()
+            if self.registration and self.registration.restart.exists():
+                self.restart(states, ports, args.startup_timeout)
             for name, child in self.children.items():
                 state = states[name]
                 if state.disabled:
@@ -245,9 +289,9 @@ class _Supervisor:
                     if ready:
                         state.deadline = None
                         state.healthy_since = now
-                        print(f"{name} recovered (pid {child.pid})", flush=True)
+                        self.report(f"{name} recovered (pid {child.pid})")
                     elif now >= state.deadline:
-                        print(f"{name} restart timed out", file=sys.stderr, flush=True)
+                        self.report(f"{name} restart timed out", file=sys.stderr)
                         self._close_child(name, child)
                     continue
 
@@ -275,20 +319,28 @@ class _Supervisor:
                         _http_port(ports[name], f"{name} port")
                     replacement = self.start(name, command, **kwargs)
                 except (OSError, RuntimeError) as exc:
-                    print(f"Cannot restart {name}: {exc}", file=sys.stderr, flush=True)
+                    self.report(f"Cannot restart {name}: {exc}", file=sys.stderr)
                     continue
                 state.deadline = time.monotonic() + args.startup_timeout
                 if name == "broker":
                     lines = self._broker_lines(replacement)
+            if self.registration:
+                offline = {name for name, state in states.items()
+                           if state.disabled or state.retry_at or state.deadline}
+                self.registration.update("degraded" if offline else "running", self.children, offline)
             time.sleep(0.1)
 
-    def wait_http(self, endpoints, timeout):
+    def wait_http(self, endpoints, timeout, *, restarting=False):
         pending = endpoints.copy()
         started = time.monotonic()
         next_report = 5
         errors = {}
         while pending:
             self.check()
+            if restarting:
+                for name in endpoints:
+                    if self.children[name].poll() is not None:
+                        raise RuntimeError(f"{name} exited during restart")
             for name, port in list(pending.items()):
                 try:
                     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
@@ -304,7 +356,7 @@ class _Supervisor:
                                     for name, port in pending.items())
                 if elapsed >= timeout:
                     raise RuntimeError(f"Startup timed out after {elapsed:.1f}s: {details}")
-                print(f"Still waiting after {elapsed:.1f}s: {details}", file=sys.stderr, flush=True)
+                self.report(f"Still waiting after {elapsed:.1f}s: {details}", file=sys.stderr)
                 next_report += 10
             if pending:
                 time.sleep(0.05)
@@ -313,11 +365,15 @@ class _Supervisor:
         # Stop app workers before the broker so lifespan shutdown can use it.
         # The group may still exist after a reload/worker supervisor exits.
         errors = []
+        if self.registration:
+            self.registration.update("stopping", self.children)
         for name, child in reversed(self.children.items()):
             try:
                 self._close_child(name, child)
             except (OSError, subprocess.TimeoutExpired) as exc:
                 errors.append(f"{name} (pid {child.pid}): {exc}")
+        if self.registration:
+            self.registration.close(not errors)
         if errors:
             raise RuntimeError("Shutdown failed: " + "; ".join(errors))
 
@@ -333,7 +389,9 @@ class _Supervisor:
                 child.wait(timeout=5)
             self.closed.add(name)
         finally:
-            if child.stdout and child.poll() is not None:
+            if self.registration:
+                self.registration.finish(name)
+            if name == "broker" and child.stdout and child.poll() is not None:
                 child.stdout.close()
 
     @staticmethod
@@ -447,6 +505,12 @@ def _run(args, supervisor, directory):
         raise RuntimeError("app, broker, dashboard and frontend need distinct ports")
     if args.broker_port:
         _http_port(args.broker_port, "--broker-port")
+    try:
+        supervisor.registration = _stacks.Registration(args, endpoints)
+    except (OSError, RuntimeError) as exc:
+        if args.detach:
+            raise
+        print(f"Sunstrike stack controls unavailable: {exc}. Use Ctrl+C instead.", file=sys.stderr)
     path = Path(directory) / "broker.sock"
     command = [_binary(args.binary, root), "--port", str(args.broker_port)]
     if os.name != "nt":
@@ -455,17 +519,19 @@ def _run(args, supervisor, directory):
         command.extend(["--data-dir", args.data_dir])
     if args.max_bytes is not None:
         command.extend(["--max-bytes", str(args.max_bytes)])
+    if args.max_clients is not None:
+        command.extend(["--max-clients", str(args.max_clients)])
     broker = supervisor.start("broker", command, stdout=subprocess.PIPE)
     port = supervisor.broker_port(broker, args.startup_timeout)
-    env = dict(os.environ, SUNSTRIKE_PORT=str(port))
+    env = dict(os.environ, SUNSTRIKE_PORT=str(port), PYTHONUNBUFFERED="1")
     if os.name == "nt":
         env.pop("SUNSTRIKE_SOCKET", None)
-        print(f"Broker: {HOST}:{port}", flush=True)
+        supervisor.report(f"Broker: {HOST}:{port}")
     else:
         if not path.is_socket():
             raise RuntimeError(f"broker did not create socket {path}")
         env["SUNSTRIKE_SOCKET"] = str(path)
-        print(f"Broker: {HOST}:{port} (Unix socket: {path})", flush=True)
+        supervisor.report(f"Broker: {HOST}:{port} (Unix socket: {path})")
     target = args.app
     if args.mode == "serve":
         env.update(SUNSTRIKE_ASGI_APP=args.app, SUNSTRIKE_DIST=str(frontend),
@@ -494,8 +560,13 @@ def _run(args, supervisor, directory):
                          cwd=frontend)
     supervisor.wait_http(endpoints, args.startup_timeout)
     supervisor.check()
+    if supervisor.registration:
+        supervisor.registration.update("running", supervisor.children, ports={**endpoints, "Broker": port})
     for name, number in endpoints.items():
-        print(f"{name}: http://{HOST}:{number}", flush=True)
+        supervisor.report(f"{name}: http://{HOST}:{number}")
+    if supervisor.startup:
+        _stacks._publish(supervisor.startup, dict(supervisor.registration.info, uptime=0))
+        supervisor.startup = None
     supervisor.supervise(args, endpoints, port, path)
 
 
@@ -507,17 +578,69 @@ def client():
     os.execv(binary, [str(binary), *sys.argv[1:]])
 
 
+def _run_worker(args):
+    module, _, name = args.handler.partition(":")
+    if not module or not name.isidentifier():
+        raise ValueError("expected module:handler")
+    sys.path.insert(0, str(Path.cwd()))
+    try:
+        handler = getattr(importlib.import_module(module), name)
+        if not inspect.isfunction(handler):
+            raise ValueError("expected a Python function")
+        options = dict(once=args.once, retries=args.retries, retry_delay=args.retry_delay,
+                       lease=args.lease, dead_letter=args.dead_letter)
+        if inspect.iscoroutinefunction(handler):
+            async def consume():
+                async with AsyncBroker(port=args.broker_port, namespace=args.namespace) as client:
+                    await client.worker(args.queue, handler, **options)
+
+            asyncio.run(consume())
+        else:
+            with Broker(port=args.broker_port, namespace=args.namespace, timeout=5) as client:
+                client.task(args.queue)(handler)
+                client.worker(args.queue, **options)
+    finally:
+        sys.path.pop(0)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="sunstrike", description=__doc__)
     modes = parser.add_subparsers(dest="mode", required=True)
     _docs.add_parser(modes)
     _doctor.add_parser(modes)
+    _ops.add_parser(modes)
+    worker = modes.add_parser("worker", help="run a JSON queue consumer in this process")
+    worker.add_argument("handler", metavar="module:handler")
+    worker.add_argument("queue")
+    worker.add_argument("--broker-port", type=_doctor._port, default=os.getenv("SUNSTRIKE_PORT") or 6380)
+    worker.add_argument("--namespace", default="")
+    worker.add_argument("--lease", default="30s")
+    worker.add_argument("--retries", type=int)
+    worker.add_argument("--retry-delay", default="1s")
+    worker.add_argument("--dead-letter")
+    worker.add_argument("--once", action="store_true")
+    controls = {}
+    for name, help_text in (
+        ("stop", "stop a local dev or serve stack"),
+        ("restart", "restart app services without stopping the broker"),
+        ("status", "show stack processes, ports and uptime"),
+        ("ps", "list this user's local stacks"),
+        ("logs", "read the live stack log"),
+    ):
+        control = controls[name] = modes.add_parser(name, help=help_text)
+        if name != "ps":
+            control.add_argument("--port", type=_doctor._port, help="select a stack by its FastAPI port")
+        if name in ("status", "ps"):
+            control.add_argument("--json", action="store_true", help="print machine-readable status")
+    controls["logs"].add_argument("-f", "--follow", action="store_true", help="follow new output")
+    controls["logs"].add_argument("-n", "--lines", type=int, default=100, help="initial lines (default: 100)")
     init = modes.add_parser("init", help="prepare project instructions for coding agents")
     init.add_argument("--ai", action="store_true", required=True, help="add local Sunstrike guidance")
     init.add_argument("--dry-run", action="store_true", help="preview changes without writing files")
     dev = modes.add_parser("dev", help="run FastAPI, optionally with Vite and HMR")
     serve = modes.add_parser("serve", help="serve a built SPA through FastAPI without Node")
     for command in (dev, serve):
+        command.add_argument("-d", "--detach", action="store_true", help="start in the background")
         command.add_argument("app", nargs="?", metavar="module:app", help="auto-detect if omitted")
         command.add_argument("--app-dir", type=Path, help="Python import root for an explicit app")
         command.add_argument("--binary", metavar="PATH")
@@ -532,6 +655,7 @@ def main(argv=None):
         command.add_argument("--no-dashboard", action="store_true")
         command.add_argument("--data-dir")
         command.add_argument("--max-bytes", type=int)
+        command.add_argument("--max-clients", type=int, help="broker connection limit (default: 128)")
         command.add_argument("--api-prefix", default="/api", help="backend path prefix (default: /api)")
     frontend = dev.add_mutually_exclusive_group()
     frontend.add_argument("--frontend", type=Path, metavar="DIR", help="Vite project directory")
@@ -542,6 +666,26 @@ def main(argv=None):
                        help="public build output containing index.html")
     serve.set_defaults(reload=False, frontend_port=None, no_frontend=False)
     args = parser.parse_args(argv)
+    if args.mode == "worker":
+        try:
+            _run_worker(args)
+        except KeyboardInterrupt:
+            return 130
+        except Exception as exc:
+            print(f"sunstrike worker: {exc}", file=sys.stderr)
+            return 1
+        return 0
+    if args.mode in controls:
+        try:
+            _stacks.run(args)
+        except KeyboardInterrupt:
+            return 130
+        except (OSError, RuntimeError, ValueError) as exc:
+            print(f"sunstrike {args.mode}: {exc}", file=sys.stderr)
+            return 1
+        return 0
+    if args.mode in {"db", "backup", "deploy", "rollback", "releases"}:
+        return _ops.run(args)
     if args.mode == "doctor":
         return _doctor.run(args)
     if args.mode in {"docs", "init"}:
@@ -570,14 +714,37 @@ def main(argv=None):
         command.error("--restart-limit must be nonnegative")
     if args.max_bytes is not None and args.max_bytes < 0:
         command.error("--max-bytes must be nonnegative")
+    if args.max_clients is not None and not 1 <= args.max_clients <= 65535:
+        command.error("--max-clients must be between 1 and 65535")
 
     supervisor = _Supervisor()
+    startup = os.environ.pop("_SUNSTRIKE_STARTUP", None) if args.detach else None
+    if args.detach and not startup:
+        try:
+            _stacks.detach(sys.argv[1:] if argv is None else argv, args.startup_timeout)
+        except KeyboardInterrupt:
+            return 130
+        except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
+            print(f"sunstrike {args.mode}: {exc}", file=sys.stderr)
+            return 1
+        return 0
+    if startup:
+        supervisor.startup = Path(startup)
     previous = {sig: signal.signal(sig, supervisor.stop) for sig in (signal.SIGINT, signal.SIGTERM)}
     try:
         # Keep the path short even on macOS with a deep per-user TMPDIR.
         with tempfile.TemporaryDirectory(prefix="sunstrike-", dir=None if os.name == "nt" else "/tmp") as directory:
             try:
                 _run(args, supervisor, directory)
+            except (OSError, RuntimeError) as exc:
+                if supervisor.startup:
+                    detail = ""
+                    if supervisor.registration:
+                        with supervisor.registration.log.open("rb") as log:
+                            log.seek(max(0, log.seek(0, os.SEEK_END) - 4096))
+                            detail = log.read().decode(errors="replace")
+                    _stacks._publish(supervisor.startup, {"error": f"{exc}\n{detail}".rstrip()})
+                raise
             finally:
                 supervisor.close()
     except _Shutdown:

@@ -1,6 +1,6 @@
 ---
 name: sunstrike
-description: Use when integrating or debugging Sunstrike in FastAPI, Vite, Python workers, Node or C++, including caching, temporary storage, queues, pub/sub and Studio.
+description: Use when integrating or debugging Sunstrike in FastAPI, Vite, Python workers, Node or C++, including caching, queues, Studio, database migrations, backups and release switches.
 ---
 
 # Sunstrike
@@ -15,7 +15,7 @@ processes. Prefer the installed manual over assumptions based on Redis:
   manual or `sunstrike docs --all` to read it together.
 - Topics: `start`, `fastapi`, `cache`, `storage`, `queues`, `events`, `assets`,
   `monitoring`, `cli`, `recipes`, `troubleshooting`, `typescript`, `cpp`,
-  `commands`, `api`.
+  `database`, `deploy`, `commands`, `api`.
 - Without the CLI, inspect the available SDK source or examples. Verify methods
   on the actual client before suggesting code.
 - For requested project setup, preview `sunstrike init --ai --dry-run`.
@@ -23,6 +23,26 @@ processes. Prefer the installed manual over assumptions based on Redis:
 - For running stacks use `sunstrike doctor --json` with actual ports. Add
   `--health-path /health` only if the app defines that read-only route.
   Service restarts do not preserve in-memory data. See `sunstrike docs cli`.
+- For background operation use `sunstrike dev -d` or `sunstrike serve -d`.
+  Inspect `sunstrike ps --json`, `sunstrike status --json` and
+  `sunstrike logs -n 50` before restarting anything. `sunstrike restart`
+  interrupts HTTP services but leaves the broker running. `sunstrike stop`
+  stops the entire stack. Run controls from the launch directory; select
+  by FastAPI port with `--port` when needed.
+
+## Preserve data during upgrades
+
+- Read `sunstrike docs database` and `sunstrike docs deploy`. Generate
+  revisions only in development. Review the files, `sunstrike db current`
+  and `sunstrike db plan --json` before proposing an upgrade.
+- Do not assume `--data-dir` protects SQL data or uploads. Do not create a
+  missing production database, stamp an unknown schema, or replay writes.
+- Use `sunstrike deploy --dry-run` for planning, not to apply migrations.
+  Ask for explicit approval for the target environment and reviewed plan
+  before changing a live database or routing traffic. Use the reviewed
+  revision and digest; keep old writers compatible.
+- `rollback` is a proxy switch, never a database restore. A database
+  snapshot cannot include later writes. Restore to a separate target.
 
 ## Wire up a local app
 
@@ -58,8 +78,13 @@ Use same-origin `/api` URLs. For a built frontend, stop dev and run
 - **Background work:** `await sun.enqueue("render", {"id": "42"})` sends JSON.
   Run a separate synchronous `Broker` process on the same port. Register a
   regular function with `@broker.task("render")` and call `broker.worker("render")`.
-  For async consumers use `AsyncBroker.take` and `ack` after success. Size the
-  lease for the work and use stable IDs to tolerate duplicate delivery.
+  Alternatively run `sunstrike worker tasks:render render` with a plain sync
+  or async function or use `await db.worker("render", handler)` on AsyncBroker.
+  Continuous workers renew leases, retry reported errors three times and move
+  exhausted work to `render:dead`. Raw `take` requires manual renewal and ACK.
+  Use stable business IDs; `deduplication_key` covers outstanding jobs only.
+  Before upgrading to 1.6, stop and copy the data directory. The new snapshot
+  written at startup is not readable by old binaries.
 - **Live events:** `await sun.publish("updates", "42")` reaches current
   subscribers only. Use synchronous `Broker.subscribe` for messages or
   `Broker.watch` for key changes off the event loop. Bridge to browsers through

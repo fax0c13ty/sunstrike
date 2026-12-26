@@ -1,5 +1,5 @@
 {
-  "version": "1.4.0",
+  "version": "1.6.0",
   "signatures": {
     "Sunstrike": {
       "signature": "(app: FastAPI, *, profile: Literal['hackathon', 'development']='hackathon', namespace: str | None=None, broker: AsyncBroker | None=None, monitor: bool=True, wait: float=2.0, lease: str='15s')",
@@ -32,7 +32,7 @@
       "summary": "Set expiry as a duration or integer seconds and return 0 if absent."
     },
     "Sunstrike.enqueue": {
-      "signature": "(queue: str, payload: _Payload, delay: str | None=None) -> int",
+      "signature": "(queue: str, payload: _Payload, delay: str | None=None, *, deduplication_key: str | None=None) -> int",
       "async": true,
       "summary": "Queue a JSON-encoded payload and return the job ID."
     },
@@ -107,7 +107,7 @@
       "summary": "Set a duration such as '500ms' or an integer number of seconds."
     },
     "AsyncBroker.push": {
-      "signature": "(queue: str, payload: str, delay: str | None=None) -> int",
+      "signature": "(queue: str, payload: str, delay: str | None=None, *, deduplication_key: str | None=None) -> int",
       "async": true,
       "summary": "Queue a string with an optional delay and return the job ID."
     },
@@ -121,13 +121,33 @@
       "async": true,
       "summary": "Acknowledge a delivery and return 1 for a live receipt, otherwise 0."
     },
+    "AsyncBroker.job_id": {
+      "signature": "(queue: str, receipt: int) -> int | None",
+      "async": true,
+      "summary": "Return the original push ID for a live receipt."
+    },
+    "AsyncBroker.renew": {
+      "signature": "(queue: str, receipt: int, lease: str='30s') -> int",
+      "async": true,
+      "summary": "Renew a live lease from now; return 0 for a stale receipt."
+    },
+    "AsyncBroker.fail": {
+      "signature": "(queue: str, receipt: int, *, retries: int=3, retry_delay: str='1s', dead_letter: str | None=None) -> int",
+      "async": true,
+      "summary": "Return 1 for retry, 2 for dead-letter transfer or 0 for a stale receipt."
+    },
+    "AsyncBroker.worker": {
+      "signature": "(queue: str, handler: Callable[[Any], Awaitable[object]], *, once: bool=False, lease: str='30s', poll_interval: float=0.1, retries: int | None=None, retry_delay: str='1s', dead_letter: str | None=None) -> bool",
+      "async": true,
+      "summary": "Run an async JSON handler with lease renewal and bounded failure retries."
+    },
     "AsyncBroker.depth": {
       "signature": "(queue: str) -> int",
       "async": true,
       "summary": "Count ready, delayed and leased jobs."
     },
     "AsyncBroker.enqueue": {
-      "signature": "(queue: str, payload: _Payload, delay: str | None=None) -> int",
+      "signature": "(queue: str, payload: _Payload, delay: str | None=None, *, deduplication_key: str | None=None) -> int",
       "async": true,
       "summary": "Queue a JSON-encoded payload and return the job ID."
     },
@@ -172,7 +192,7 @@
       "summary": "Return milliseconds left, -1 for no expiry or -2 for a missing key."
     },
     "Broker.push": {
-      "signature": "(queue: str, payload: str, delay: str | None=None) -> int",
+      "signature": "(queue: str, payload: str, delay: str | None=None, *, deduplication_key: str | None=None) -> int",
       "async": false,
       "summary": "Queue a string with an optional delay and return the job ID."
     },
@@ -185,6 +205,21 @@
       "signature": "(queue: str, receipt: int) -> int",
       "async": false,
       "summary": "Acknowledge a delivery and return 1 for a live receipt, otherwise 0."
+    },
+    "Broker.job_id": {
+      "signature": "(queue: str, receipt: int) -> int | None",
+      "async": false,
+      "summary": "Return the original push ID for a live receipt."
+    },
+    "Broker.renew": {
+      "signature": "(queue: str, receipt: int, lease: str='30s') -> int",
+      "async": false,
+      "summary": "Renew a live lease from now; return 0 for a stale receipt."
+    },
+    "Broker.fail": {
+      "signature": "(queue: str, receipt: int, *, retries: int=3, retry_delay: str='1s', dead_letter: str | None=None) -> int",
+      "async": false,
+      "summary": "Return 1 for retry, 2 for dead-letter transfer or 0 for a stale receipt."
     },
     "Broker.depth": {
       "signature": "(queue: str) -> int",
@@ -207,7 +242,7 @@
       "summary": "Stream [change, key, action] events matching the namespaced prefix."
     },
     "Broker.enqueue": {
-      "signature": "(queue: str, payload: _Payload, delay: str | None=None) -> int",
+      "signature": "(queue: str, payload: _Payload, delay: str | None=None, *, deduplication_key: str | None=None) -> int",
       "async": false,
       "summary": "Queue a JSON-encoded payload and return the job ID."
     },
@@ -217,9 +252,9 @@
       "summary": "Register a synchronous handler for decoded JSON jobs on this queue."
     },
     "Broker.worker": {
-      "signature": "(queue: str, *, once: bool=False, lease: str='30s', poll_interval: float=0.1) -> bool",
+      "signature": "(queue: str, *, once: bool=False, lease: str='30s', poll_interval: float=0.1, retries: int | None=None, retry_delay: str='1s', dead_letter: str | None=None) -> bool",
       "async": false,
-      "summary": "Run until interrupted, acknowledging jobs after the handler succeeds."
+      "summary": "Renew active leases and acknowledge on success; continuous workers retry failures."
     },
     "Subscription.close": {
       "signature": "() -> None",

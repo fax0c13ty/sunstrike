@@ -41,13 +41,17 @@ string. Use positive integers with `ms`, `s`, `m`, `h` or `d` (max `365d`).
   whether removed. `pttl(key)` returns milliseconds, -1 persistent or -2 absent.
 - `push(queue, payload, options?)` sends text; `enqueue` JSON-stringifies
   instead and rejects an undefined JSON result. Both return a numeric push
-  ID. `PushOptions.delay` defaults to immediate delivery.
+  ID. `PushOptions.delay` defaults to immediate delivery. `deduplicationKey`
+  coalesces outstanding jobs within a queue until ACK or dead-letter transfer.
 - `take(queue, options?)` polls for a `Job` (`receipt: number`, `payload:
   string`) or `null`. `TakeOptions.lease` defaults to 30 seconds on the server.
   `ack(queue, receipt)` returns `true` only for a live lease on that queue.
   Use the receipt, not the push ID. Expiry permits redelivery with a new
   receipt. `depth(queue)` counts ready, delayed and leased jobs.
-- `workOnce<T>(queue, handler, options?)` uses `TakeOptions`. It returns
+- `jobId(queue, receipt)` returns the original ID or null. `renew(queue,
+  receipt, lease)` renews from now. `fail(queue, receipt, options?)` reports
+  failure (0 stale, 1 retry, 2 dead-letter transfer).
+- `workOnce<T>(queue, handler, options?)` uses `TakeOptions` and `RetryOptions`. It returns
   `false` if idle. Otherwise it parses JSON, awaits `Handler<T>(payload, job)`
   (`void` or `Promise<void>`), acknowledges and returns `true`. `T` defaults
   to `unknown` and is not validated. Parsing or handler errors skip the ack;
@@ -56,6 +60,11 @@ string. Use positive integers with `ms`, `s`, `m`, `h` or `d` (max `365d`).
   adds `once` (default false), `pollMs` (100, idle only) and `signal`
   (`AbortSignal`). Once mode returns the single poll result. Aborting stops
   the loop with `false`, not an interruption of an active handler.
+  Workers renew leases while awaiting the handler. Continuous mode retries
+  JSON and handler errors three times by default with exponential backoff
+  from 1s, then moves the job to `<queue>:dead`. Configure `retries`,
+  `retryDelay`, `deadLetter`. One-shot calls propagate errors unless retries
+  are explicit. A blocked event loop prevents lease renewal.
 
 ## Live streams and errors
 

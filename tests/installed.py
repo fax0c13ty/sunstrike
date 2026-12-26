@@ -61,7 +61,7 @@ sys.exit(main())
 """]
     process = await asyncio.create_subprocess_exec(
         *command, mode, "--port", "0", "--dashboard-port", "0", "--broker-port", "0",
-        "--data-dir", "data", cwd=root, env=env,
+        "--data-dir", "data", "--max-clients", "256", cwd=root, env=env,
         stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE)
     addresses = {}
     try:
@@ -84,6 +84,16 @@ sys.exit(main())
         ], cwd=root, env=env, timeout=10))
         assert report["ok"] and len(report["checks"]) == 3, report
         client = scripts / ("sunstrike-cli.exe" if windows else "sunstrike-cli")
+        if mode == "dev":
+            (root / "tasks.py").write_text(
+                "def sync(job):\n    assert job == 17\n"
+                "async def asynchronous(job):\n    assert job == 17\n", encoding="utf-8")
+            for name in ("sync", "asynchronous"):
+                subprocess.check_call([client, "--port", port, "QPUSH", name, "17"], cwd=root, env=env)
+                subprocess.check_call([scripts / "sunstrike", "worker", "tasks:" + name, name,
+                                       "--broker-port", port, "--once"], cwd=root, env=env, timeout=10)
+                assert subprocess.check_output([client, "--port", port, "QLEN", name],
+                                               cwd=root, env=env).strip() == b"0"
         if mode == "serve":
             restored = subprocess.check_output([client, "--port", port, "GET", "ready"],
                                                cwd=root, env=env, timeout=4)
@@ -101,6 +111,11 @@ sys.exit(main())
         if mode == "serve":
             with urlopen(url, timeout=4) as result:
                 assert result.read() == b"demo"
+        stop = await asyncio.create_subprocess_exec(
+            scripts / "sunstrike", "stop", cwd=root, env=env, stdout=asyncio.subprocess.PIPE)
+        message, _ = await asyncio.wait_for(stop.communicate(), 55)
+        assert stop.returncode == 0 and b"Sunstrike stopped." in message, message
+        await asyncio.wait_for(process.wait(), 10)
     finally:
         if process.returncode is None:
             if windows:
@@ -110,6 +125,29 @@ sys.exit(main())
         process.stdin.close()
         await asyncio.wait_for(process.wait(), 20)
     assert process.returncode == 0, f"{mode} shutdown failed: exit {process.returncode}"
+
+
+def detached(launcher, root):
+    def cli(*args):
+        return subprocess.check_output([launcher, *args], cwd=root, timeout=90).decode("utf-8")
+
+    try:
+        cli("serve", "-d", "--port", "0", "--broker-port", "0", "--no-dashboard")
+        first = json.loads(cli("status", "--json"))
+        assert first["detached"] and first["mode"] == "serve" and first["state"] == "running"
+        url = f"http://127.0.0.1:{first['ports']['App']}"
+        with urlopen(url + "/api/count?phase=detached", timeout=5) as response:
+            assert response.read() == b"1"
+        cli("restart")
+        second = json.loads(cli("status", "--json"))
+        assert first["pid"] == second["pid"] and first["ports"] == second["ports"]
+        assert first["services"]["broker"] == second["services"]["broker"]
+        assert first["services"]["uvicorn"] != second["services"]["uvicorn"]
+        assert "Restarting application services" in cli("logs")
+        with urlopen(url + "/api/count?phase=after", timeout=5) as response:
+            assert response.read() == b"2"
+    finally:
+        cli("stop")
 
 
 def check_agent_tools(launcher, root):
@@ -123,6 +161,10 @@ def check_agent_tools(launcher, root):
     assert index["version"] == version("sunstrike")
     assert index["signatures"]["Sunstrike.invalidate"]["async"]
     assert "X-Sunstrike-Cache" in cli("docs", "cache")
+    assert "sunstrike db plan" in cli("docs", "database")
+    assert "sunstrike rollback" in cli("docs", "deploy")
+    assert "--revision" in cli("db", "migrate", "--help")
+    assert "--dry-run" in cli("deploy", "--help")
     assert cli("docs", "--all") == (manual / "llms-full.txt").read_text(encoding="utf-8").strip()
     assert "AGENTS.md" in cli("init", "--ai", "--dry-run")
     assert not list(root.iterdir())
@@ -144,6 +186,7 @@ async def main():
         (root / "web/package.json").write_text('{"devDependencies":{"vite":"^8"}}')
         (root / "web/dist/index.html").write_text("demo")
         await run(root, "serve")
+        detached(launcher, root)
         (root / "main.py").write_text(APP)
         result = subprocess.run([sys.executable, "-m", "sunstrike.dev", "dev"], cwd=root,
                                 text=True, capture_output=True, timeout=5)

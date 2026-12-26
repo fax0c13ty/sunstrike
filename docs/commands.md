@@ -32,15 +32,23 @@ watch filters and queues client-side, but leaves channel names literal. Wire-lev
 
 | Command | Reply |
 | --- | --- |
-| `QPUSH queue payload [DELAY duration]` | Job ID. Delayed jobs do not block ready jobs. |
+| `QPUSH queue payload [DELAY duration] [DEDUP key]` | Job ID. A nonempty key returns the existing outstanding ID on that queue without replacing its payload or delay. |
 | `QTAKE queue [LEASE duration]` | `[receipt, payload]` or null immediately. Default lease: 30 seconds. |
+| `QID queue receipt` | Original push ID for a live delivery, otherwise null. |
+| `QRENEW queue receipt duration` | Set a live lease to this duration from now. Returns `1` on success, `0` if stale or wrong queue. |
+| `QFAIL queue receipt retries delay deadQueue` | Atomically schedule another attempt (`1`) or move to a different queue (`2`). Returns `0` for a stale or mismatched receipt. |
 | `QACK queue receipt` | `1` for a live receipt on this queue, otherwise `0`. |
 | `QLEN queue` | Total ready, delayed, and leased jobs. |
 
 Ready jobs are FIFO. Expired leases rejoin the tail. **Acknowledge the receipt
 from `QTAKE`, not the ID from `QPUSH`.** Each new delivery gets a new receipt.
-Choose a lease longer than the handler's expected runtime. There is no retry
-limit or dead-letter queue; a failing job can return indefinitely.
+`QFAIL` counts reported failures, not lease expirations. `retries` (0-1000)
+is the number of additional attempts. The first retry waits `delay`, then
+the delay doubles up to 365 days. The push ID survives retries and transfer.
+ACK or transfer releases the source deduplication key. Transfer resets the
+failure count. Under `USE`, both queue names are relative. A rejected
+transfer (e.g. a longer name exceeds the byte budget) leaves the lease intact.
+Worker death or loss of a reply can still result in duplicate work.
 
 ## Live events
 
@@ -68,20 +76,25 @@ be disconnected; no event history is retained.
 
 ## Operating limits
 
-- Server: `./build/sunstrike [--port 6380] [--socket PATH] [--data-dir PATH] [--max-bytes N]`.
+- Server: `./build/sunstrike [--port 6380] [--socket PATH] [--data-dir PATH] [--max-bytes N] [--max-clients N]`.
   Port `0` selects a free port. The CLI takes `--port` before the command.
 - `--socket PATH` adds an owner-only Unix socket alongside loopback TCP. Use
   `./build/sunstrike-cli --socket PATH PING`. Existing socket paths are not overwritten.
-- One `poll` loop, 128 connected clients. Requests are
+- One poll loop, `--max-clients` defaults to 128 (1-65535, subject to OS limits).
+  TCP and Unix connections share this limit. Requests are
   RESP2 arrays of 1–16 bulk strings, up to 1 MiB including framing. No inline
   protocol, `HELLO`, RESP3, `SELECT`, or transactions. Disable transactions
   when using redis-py pipelines. List replies are limited to 8 MiB; use a prefix.
 - Logical storage charge: 32 bytes per key or job plus the byte lengths of
-  its name and value or payload. Zero means unlimited. Indexes, network buffers
+  its name, value or payload and optional deduplication key. Zero means unlimited. Indexes, network buffers
   and temporary snapshots require additional memory. `GET` and `SET` refresh LRU.
 - Use a dedicated local filesystem directory for persistence. Checkpoints occur
-  on `SAVE`, graceful shutdown, and when the journal would reach 16 MiB.
+  at startup after recovery, on `SAVE`, graceful shutdown, and when the
+  journal would reach 16 MiB. Each mutation commits a checksummed v3 operation
+  frame before the reply. Reads update recency on the next commit.
   A truncated final record is discarded on recovery; checksum failures stop startup.
   A lost reply does not prove a write failed. Check state before retrying.
-  The new reader supports v1 images and v2 deltas. Do not downgrade a data
-  directory with pending deltas to a v1-only reader.
+  The reader accepts old snapshots, v1 images and v2 deltas. **Before upgrading**
+  stop the previous server and copy the entire directory. Startup writes a new
+  snapshot format. Older servers cannot open it. Never run two versions on the
+  same directory. An old copy does not include writes since the upgrade.

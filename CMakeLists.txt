@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(sunstrike VERSION 1.4.0 LANGUAGES CXX)
+project(sunstrike VERSION 1.6.0 LANGUAGES CXX)
 set(CMAKE_CXX_EXTENSIONS OFF)
 if(WIN32)
     add_compile_definitions(NOMINMAX WIN32_LEAN_AND_MEAN _WIN32_WINNT=0x0A00)

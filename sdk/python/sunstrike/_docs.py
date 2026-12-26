@@ -8,7 +8,7 @@ from pathlib import Path
 MANUAL = Path(__file__).resolve().with_name("manual")
 TOPICS = (
     "start", "cli", "fastapi", "cache", "storage", "queues", "events", "assets",
-    "monitoring", "recipes", "troubleshooting", "commands", "typescript", "cpp", "api",
+    "monitoring", "database", "deploy", "recipes", "troubleshooting", "commands", "typescript", "cpp", "api",
 )
 
 

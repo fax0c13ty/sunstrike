@@ -241,12 +241,98 @@ async def verify_recovery():
                 print("Recovery: retry, persistence, worker restart, limit and doctor passed.")
 
 
+async def verify_stop():
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        env = {"HOME": tmp}
+
+        async def stop(*options, cwd=root, status=0):
+            proc = await asyncio.create_subprocess_exec(
+                sys.executable, "-m", "sunstrike.dev", "stop", *options, cwd=cwd,
+                env={**os.environ, **env}, stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.STDOUT)
+            output, _ = await asyncio.wait_for(proc.communicate(), 55)
+            assert proc.returncode == status, output
+            return output.decode()
+
+        async with stack(cwd=root, env=env) as first, stack(cwd=root, env=env) as second:
+            a, b = (s["App"].rsplit(":", 1)[1] for s in (first, second))
+            assert "No managed" in await stop(cwd=ROOT)
+            ambiguous = await stop(status=1)
+            assert a in ambiguous and b in ambiguous
+            assert "Sunstrike stopped." in await stop("--port", b)
+            async with httpx.AsyncClient(trust_env=False) as api:
+                assert (await api.get(first["App"] + "/health")).is_success
+                try:
+                    await api.get(second["App"] + "/health")
+                except httpx.ConnectError:
+                    pass
+                else:
+                    raise AssertionError("stop returned before the selected app shut down")
+            assert "Sunstrike stopped." in await stop()
+            assert "No managed" in await stop()
+        assert not list((root / ".sunstrike/run").glob("*.run"))
+        print("Stop: project isolation, app port selection and repeated shutdown passed.")
+
+
+async def verify_detached():
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        env = dict(os.environ, HOME=tmp, SUNSTRIKE_BINARY=str(ROOT / "build/sunstrike"))
+
+        async def launch(*args, cwd=root):
+            return await asyncio.create_subprocess_exec(
+                sys.executable, "-m", "sunstrike.dev", *args, cwd=cwd, env=env,
+                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
+
+        async def cli(*args, status=0, cwd=root):
+            proc = await launch(*args, cwd=cwd)
+            output, _ = await asyncio.wait_for(proc.communicate(), 60)
+            assert proc.returncode == status, (args, output)
+            return output.decode()
+
+        start = ("dev", "main:app", "-d", "--port", "0", "--broker-port", "0", "--dashboard-port", "0")
+        assert "uvicorn" in await cli(*start, status=1)
+        assert json.loads(await cli("ps", "--json")) == []
+        app = root / "main.py"
+        source = "from fastapi import FastAPI\napp=FastAPI()\n"
+        app.write_text(source)
+        follower = None
+        try:
+            await cli(*start)
+            first = json.loads(await cli("status", "--json"))
+            listing = json.loads(await cli("ps", "--json", cwd=ROOT))
+            assert [s["pid"] for s in listing] == [first["pid"]]
+            assert len((await cli("logs", "-n", "2")).splitlines()) == 2
+            follower = await launch("logs", "-f")
+            assert await asyncio.wait_for(follower.stdout.readline(), 5)
+            app.write_text("raise RuntimeError('broken import')\n")
+            assert "Restart failed" in await cli("restart", status=1)
+            broken = json.loads(await cli("status", "--json"))
+            assert broken["state"] == "degraded" and broken["services"]["uvicorn"] is None
+            app.write_text(source + "print('loaded the corrected application')\n")
+            await cli("restart", "--port", str(first["ports"]["App"]))
+            last = json.loads(await cli("status", "--json"))
+            assert last["state"] == "running" and last["ports"] == first["ports"]
+            assert last["services"]["broker"] == first["services"]["broker"]
+            assert last["services"]["dashboard"] != first["services"]["dashboard"]
+            assert "loaded the corrected application" in await cli("logs")
+        finally:
+            await cli("stop")
+        output, _ = await asyncio.wait_for(follower.communicate(), 5)
+        assert b"broken import" in output and b"loaded the corrected application" in output
+        assert json.loads(await cli("ps", "--json")) == []
+        print("Detached dev: startup, listing, log following and failed restart recovery passed.")
+
+
 async def verify():
     verify_cold_start()
     verify_shutdown_race()
     await verify_startup_failure()
     await verify_broker_exit()
     await verify_recovery()
+    await verify_stop()
+    await verify_detached()
     # Binding an IPv4 loopback listener must not depend on a working resolver.
     dashboard = runpy.run_path(str(ROOT / "dashboard/server.py"))
     with patch("socket.getfqdn", side_effect=AssertionError("unexpected reverse DNS")):

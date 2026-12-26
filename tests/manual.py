@@ -67,7 +67,7 @@ def verify_api():
         expected.extend(arg.arg for arg in params.kwonlyargs)
         assert expected == [arg for arg in actual if arg != "self"], name
     assert {"Sunstrike.memoize", "Sunstrike.invalidate"} <= api["signatures"].keys()
-    for mode in ("dev", "serve", "init", "docs"):
+    for mode in ("dev", "serve", "worker", "stop", "status", "ps", "logs", "restart", "init", "docs"):
         help_text = subprocess.check_output([sys.executable, "-m", "sunstrike.dev", mode, "--help"],
                                             text=True)
         for flag in set(re.findall(r"--[a-z][a-z-]+", help_text)) - {"--help"}:

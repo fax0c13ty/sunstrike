@@ -2,7 +2,7 @@
 
 `sunstrike.Broker` and `sunstrike.AsyncBroker` talk to a running broker.
 Both prefix queue names with the configured namespace. Await the async
-client's queue calls. Only the sync client provides `task` and `worker`.
+client's queue calls. Both provide `worker`; only `Broker` uses `@db.task`.
 
 1. `push` stores a text payload. `enqueue` JSON-encodes a Python value
    instead, rejecting non-finite floats. Both return a **push ID**, not
@@ -16,6 +16,10 @@ client's queue calls. Only the sync client provides `task` and `worker`.
    (maximum `365d`). `ack(queue, job.receipt)` returns 1 and removes the
    job only for a live receipt on that queue. Wrong, stale or reused
    positive receipts return 0. Redelivery gets a new receipt.
+4. `job_id(queue, receipt)` returns the original push ID while leased.
+   `push` and `enqueue` accept `deduplication_key="order:42"`: the first
+   payload wins while ready, delayed or leased on the same queue. ACK or
+   dead-letter transfer frees the key. This is not permanent deduplication.
 
 ## Run a JSON task
 
@@ -35,12 +39,23 @@ Registration is local to this client; the last handler per queue wins.
 Coroutine and generator functions are rejected with `TypeError`. A missing
 registration raises `KeyError`. The worker decodes JSON, calls the handler
 with that value alone and acknowledges on normal return, ignoring its result.
-JSON or handler errors propagate without acknowledgement. A rejected
-acknowledgement raises `BrokerError`.
+For async handlers pass the function directly to
+`await db.worker("totals", total)` on `AsyncBroker`. Alternatively run
+`sunstrike worker tasks:total totals` with a plain function in `tasks.py`.
 
-`once=True` polls once, returning `True` after success or `False` if idle.
-Otherwise the worker loops until interrupted or an error escapes, sleeping
-`poll_interval` seconds (default 0.1) only when idle.
+Both workers renew every third of the lease. Continuous mode logs JSON and
+handler failures and retries three times by default (1s, 2s, 4s), then
+moves the original payload to `totals:dead`. Configure `retries=0` to send
+directly to the dead-letter queue, or set `retry_delay="5s"` and
+`dead_letter="failed"` to change the initial delay and target. Inspect
+that queue with `take` and acknowledge after resolving the failure.
+Retries count reported failures, not interrupted leases. An unreachable
+broker or rejected transfer can stop a worker. Supervise it separately.
+
+`once=True` polls once, returning `False` if idle. For compatibility it
+propagates handler errors without ACK unless `retries` is explicit.
+With that option `True` means a delivery was handled, including retry or
+transfer. Continuous workers sleep `poll_interval` (0.1 seconds) when idle.
 
 ## Handle text explicitly with asyncio
 
@@ -60,8 +75,10 @@ async def main():
 asyncio.run(main())
 ```
 
-Allow time for processing and acknowledgement. Leases are not automatically
-renewed. Work can run more than once, so make side effects idempotent using
+Raw `take` does not renew. Use `renew(queue, receipt, "30s")` or
+`fail(queue, receipt, retries=3)` for manual processing. Avoid blocking the
+event loop. A stalled heartbeat, disconnect or crash can still cause duplicate
+work. Make side effects idempotent using
 a stable ID in the payload, not the receipt.
 
 See `sunstrike docs storage` and `sunstrike docs events`.

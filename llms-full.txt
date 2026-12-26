@@ -1,4 +1,4 @@
-# Sunstrike 1.4.0
+# Sunstrike 1.6.0
 
 # First request and worker
 
@@ -97,7 +97,73 @@ sunstrike serve app.main:app --app-dir backend --frontend web/dist
 Stop a running stack before starting another on its ports. `dev` starts
 Uvicorn, the broker, Studio and optionally project-local Vite. `serve`
 mounts a built public SPA through FastAPI. Node is needed for Vite or a
-frontend build, not for serving dist. Neither command deploys a public site.
+frontend build, not for serving dist. Neither command deploys a public site
+or migrates a database. See `sunstrike docs database` for the optional `db`
+and `backup` commands and `sunstrike docs deploy` for local proxy switches.
+
+## Run a worker
+
+Run `sunstrike worker tasks:render render --broker-port 6380` in a separate
+terminal. `tasks.py` in the current project must export a regular or async
+function `render(job)` accepting one JSON value. Importing the module must
+not start a worker. Use `--namespace demo` only if the producer uses that
+queue prefix. `--broker-port` defaults to `SUNSTRIKE_PORT` or 6380.
+
+Options: `--lease 30s`, `--retries 3`, `--retry-delay 1s`, `--dead-letter
+render:dead`. `--once` polls once and reports handler errors unless `--retries`
+was explicitly supplied. Stop this process with Ctrl+C. See `sunstrike docs queues`.
+
+## Manage local stacks
+
+```sh
+sunstrike dev -d
+sunstrike status
+sunstrike ps --json
+sunstrike logs --lines 30
+sunstrike logs -f
+sunstrike restart
+sunstrike stop
+```
+
+`dev -d` and `serve -d` (`--detach`) wait for broker readiness and HTTP
+listeners, then return to the shell. Check application readiness separately
+with `doctor`. Detached stacks do not automatically start on login or
+reboot. Use an external process manager for production workloads.
+
+`ps` lists this user's registered local stacks across project directories.
+`status` shows the current project's supervisor uptime in seconds, PID,
+ports and service PIDs. Both accept `--json`. The process state is not a
+health check. `degraded` means at least one service is down or recovering.
+When several stacks share a directory, select a stack by FastAPI port
+with `--port` on `status`, `logs`, `restart` or `stop`.
+
+`logs` shows the last 100 lines of a running stack. Use `-n N` or
+`--lines N` to change the count and `-f` or `--follow` to stream updates.
+Ctrl+C stops following only. Both foreground and background stacks capture
+service output in a temporary local log that resets at 2 MiB and is removed
+on normal shutdown. Do not print secrets or rely on it as a durable log.
+
+`restart` stops and relaunches managed Uvicorn, Studio and Vite processes
+with their original arguments, environment and ports. It does not restart
+the broker or clear queues or caches. HTTP requests may be interrupted.
+If a new app fails to start, inspect `logs`, correct it and retry `restart`.
+Use `stop` and a new launch to change options or restart the broker itself.
+
+## Stop a stack
+
+Press Ctrl+C in the original terminal or run `sunstrike stop` as the same
+user from the directory where you launched `dev` or `serve`. The command
+waits up to 45 seconds for the supervisor to shut down managed services,
+stopping the broker last. Intentional shutdown does not trigger a restart.
+If multiple stacks match, use `sunstrike stop --port 8000` with the actual
+FastAPI port printed at startup, not the broker or Vite port.
+
+With no matching stack, plain `stop` does nothing; a missing explicit port
+returns a nonzero status. Local registrations in `~/.sunstrike/run` require
+a writable home directory and file locking. Older supervisors and standalone
+brokers are not registered. Stop them from their original terminals.
+External queue consumers and independently deployed applications are not
+managed by this command. In-memory broker data is lost on shutdown.
 
 ## Discovery
 
@@ -131,6 +197,7 @@ rules before the general proxy. Serve does not run Vite rewrites.
 | `--binary PATH` | Native broker executable. Overrides `SUNSTRIKE_BINARY`. |
 | `--data-dir DIR` | Dedicated persistence directory, one process at a time. Off by default. |
 | `--max-bytes N` | Logical budget, 0 for unlimited. LRU can evict KV, not queued jobs. Not an RSS cap. |
+| `--max-clients N` | Shared broker connection limit (1-65535, default 128), subject to OS limits. |
 | `--frontend DIR` | Vite project in dev, built public directory with index.html in serve. |
 | `--api-prefix PATH` | Default `/api`. Vite proxy boundary or SPA fallback exclusion. Requires a frontend. Does not rename routes. |
 | `--reload` | Dev only. One HTTP worker, Python reload. |
@@ -308,15 +375,16 @@ Both decorators default to `ttl="1m"` (also positional) and `tag=None`
 
 `X-Sunstrike-Cache` describes the HTTP lookup:
 
-- `MISS`: a worker acquired the lease and ran the handler. This does not
-  guarantee storage. Other workers poll for `wait=2.0` seconds by default,
-  then run uncached. Choose a `Sunstrike` lease longer than the expected
+- `MISS`: a worker acquired the lease and stored the result. Waiters follow
+  one lease for up to `wait=2.0` seconds by default. If it ends without
+  a cached result, they run uncached. Choose a `Sunstrike` lease longer than the expected
   work (default `lease="15s"`). Expiry or eviction can duplicate work.
 - `HIT`: replay the stored body and headers without calling the handler.
 - `STALE`: after TTL, serve old bytes during the extra window. The lease
   owner refreshes after sending the body, not on a timer. Refresh failure
   does not extend expiry.
-- `BYPASS`: lookup failure, contention timeout or unsuitable response.
+- `BYPASS`: lookup or write failure, contention timeout or unsuitable response.
+  A failed write triggers a best-effort release of that owner's lock only.
   Early skips may omit the header. Cache failures do not retry the handler
   or suppress its errors.
 
@@ -450,7 +518,7 @@ See `sunstrike docs queues` and `sunstrike docs events`.
 
 `sunstrike.Broker` and `sunstrike.AsyncBroker` talk to a running broker.
 Both prefix queue names with the configured namespace. Await the async
-client's queue calls. Only the sync client provides `task` and `worker`.
+client's queue calls. Both provide `worker`; only `Broker` uses `@db.task`.
 
 1. `push` stores a text payload. `enqueue` JSON-encodes a Python value
    instead, rejecting non-finite floats. Both return a **push ID**, not
@@ -464,6 +532,10 @@ client's queue calls. Only the sync client provides `task` and `worker`.
    (maximum `365d`). `ack(queue, job.receipt)` returns 1 and removes the
    job only for a live receipt on that queue. Wrong, stale or reused
    positive receipts return 0. Redelivery gets a new receipt.
+4. `job_id(queue, receipt)` returns the original push ID while leased.
+   `push` and `enqueue` accept `deduplication_key="order:42"`: the first
+   payload wins while ready, delayed or leased on the same queue. ACK or
+   dead-letter transfer frees the key. This is not permanent deduplication.
 
 ## Run a JSON task
 
@@ -483,12 +555,23 @@ Registration is local to this client; the last handler per queue wins.
 Coroutine and generator functions are rejected with `TypeError`. A missing
 registration raises `KeyError`. The worker decodes JSON, calls the handler
 with that value alone and acknowledges on normal return, ignoring its result.
-JSON or handler errors propagate without acknowledgement. A rejected
-acknowledgement raises `BrokerError`.
+For async handlers pass the function directly to
+`await db.worker("totals", total)` on `AsyncBroker`. Alternatively run
+`sunstrike worker tasks:total totals` with a plain function in `tasks.py`.
 
-`once=True` polls once, returning `True` after success or `False` if idle.
-Otherwise the worker loops until interrupted or an error escapes, sleeping
-`poll_interval` seconds (default 0.1) only when idle.
+Both workers renew every third of the lease. Continuous mode logs JSON and
+handler failures and retries three times by default (1s, 2s, 4s), then
+moves the original payload to `totals:dead`. Configure `retries=0` to send
+directly to the dead-letter queue, or set `retry_delay="5s"` and
+`dead_letter="failed"` to change the initial delay and target. Inspect
+that queue with `take` and acknowledge after resolving the failure.
+Retries count reported failures, not interrupted leases. An unreachable
+broker or rejected transfer can stop a worker. Supervise it separately.
+
+`once=True` polls once, returning `False` if idle. For compatibility it
+propagates handler errors without ACK unless `retries` is explicit.
+With that option `True` means a delivery was handled, including retry or
+transfer. Continuous workers sleep `poll_interval` (0.1 seconds) when idle.
 
 ## Handle text explicitly with asyncio
 
@@ -508,8 +591,10 @@ async def main():
 asyncio.run(main())
 ```
 
-Allow time for processing and acknowledgement. Leases are not automatically
-renewed. Work can run more than once, so make side effects idempotent using
+Raw `take` does not renew. Use `renew(queue, receipt, "30s")` or
+`fail(queue, receipt, retries=3)` for manual processing. Avoid blocking the
+event loop. A stalled heartbeat, disconnect or crash can still cause duplicate
+work. Make side effects idempotent using
 a stable ID in the payload, not the receipt.
 
 See `sunstrike docs storage` and `sunstrike docs events`.
@@ -689,6 +774,198 @@ See `sunstrike docs cache` for bypass and refresh behaviour.
 
 ---
 
+# Reviewed schema changes and SQL backups
+
+Install the team's **local** wheel with `[db]` for SQLite or `[postgres]`
+for PostgreSQL. Both include SQLAlchemy 2, Alembic and filelock. PostgreSQL
+also needs the psycopg 3 driver (included in that extra) and compatible
+`pg_dump` and `pg_restore` binaries on PATH. Use a PostgreSQL client at
+least as new as the server. No database driver is needed to read this page.
+
+## Start in development
+
+Run from the project root. Use a dedicated development database with the
+same dialect and extensions as production. Export `DATABASE_URL` through
+your environment; never commit credentials. Supported URLs: `sqlite:///app.db`
+(relative file), `sqlite:////absolute/path/app.db` and synchronous
+`postgresql+psycopg://user@host/dbname` (`postgresql://` is normalized by
+the CLI). Only `sslmode` is accepted as a PostgreSQL backup URL option.
+
+```sh
+export DATABASE_URL="sqlite:///$PWD/app.db"
+sunstrike db init --metadata models:Base.metadata
+sunstrike db makemigrations "initial"
+sunstrike db plan --json
+```
+
+`init` creates `migrations/versions` and `sunstrike.toml`, never replacing
+an existing configuration. If you already have a config, add this section:
+
+```toml
+[database]
+metadata = "models:Base.metadata"
+url_env = "DATABASE_URL"
+migrations = "migrations/versions"
+backups = ".sunstrike/backups"
+```
+
+Only `makemigrations` imports the metadata module. Keep that module free
+of startup side effects and import all models before exposing `Base.metadata`.
+Generation compares tables with the live development schema and writes a
+draft Python revision. Review both directions by hand. Autogeneration is
+not complete: e.g. a rename may look like a drop and add. Commit the
+reviewed revision and config, not databases, `.sunstrike/` or credentials.
+Do not generate migrations on production. Never edit an applied revision.
+
+`db current` reports the database and revision. `db plan` shows current
+and target revisions, pending operations, blocking reasons and a digest
+of the pending files in order. Both accept `--json`. Planning does not
+execute revision files or project env.py. A blocked plan exits nonzero.
+Check the database identity as well as the digest. For **first creation**
+of a missing SQLite file only, add `--create` to `db migrate`.
+
+## Apply a reviewed change
+
+```sh
+sunstrike db current
+sunstrike db plan
+sunstrike db migrate --revision REV --digest DIGEST
+sunstrike db current
+```
+
+Replace REV and DIGEST with the reviewed target and digest. The revision
+is required. Supplying the digest additionally rejects changes to pending
+file contents. Deploy code separately; `dev`, `serve` and `deploy` never
+run migrations. No implicit downgrade or force option exists.
+
+Only linear, trusted Alembic scripts using the standard `op` and `sa`
+imports and the default schema are supported. The static check allows a
+small subset: new tables with simple columns, primary and unique constraints,
+nullable column additions without defaults and ordinary nonunique indexes.
+It rejects drops, renames, custom SQL, unknown operations, unsupported types,
+foreign keys, branches and merges. A database with existing tables and no
+revision requires a separately verified baseline, not automatic stamping.
+Use a reviewed native Alembic process for changes outside this subset.
+This is not a Python sandbox, a full drift detector or a guarantee of
+application compatibility. Even additive DDL can lock large tables.
+
+The migration takes a nonblocking deployment file lock and uses a SQLite
+immediate transaction or PostgreSQL advisory transaction lock. All launchers
+must share the same deployment root. Other tools do not honor these locks.
+Before DDL, a new database backup is made and checked. SQLite rehearses
+the upgrade on a restored copy, then applies it in a transaction. Schedule
+a write window: SQLite writers may wait throughout backup and rehearsal.
+PostgreSQL uses a 5s lock timeout and 120s statement timeout. Rehearse on
+staging with representative data before deploying. A failure should be
+investigated with `db current` and `db plan`, not a blind retry.
+
+## Backup and recovery
+
+```sh
+sunstrike backup create
+sunstrike backup list
+sunstrike backup verify PATH
+sunstrike backup restore PATH --to ./recovered.db
+```
+
+PATH is a listed `.sqlite3` or `.dump` path. Retain its `.sha256` sidecar.
+Use a private directory on a filesystem supporting hard links. Copy both
+files off-host and manage retention separately. These snapshots cover the
+SQL database only, not uploaded files, broker state, secrets or releases.
+
+SQLite uses the online backup API. Verification restores a temporary copy
+and runs `integrity_check`. Restore writes a **new** file only and refuses
+existing destinations and journal companions. Inspect and reconcile the
+copy before any manual cutover. PostgreSQL verification checks the checksum
+and archive readability, **not** live restore. Use `pg_restore --exit-on-error`
+against a separate empty database, test data and permissions there, and
+maintain independent point-in-time recovery where needed. A backup cannot
+include later writes. Do not restore it just to roll back a release.
+
+---
+
+# Blue-green traffic switches and code-only rollback
+
+This is a single-host switch between **already running** releases, not a
+server provisioner. It requires the database extra and a versioned schema.
+Your process manager starts both releases. Your reverse proxy and switch
+hook handle routing, graceful reload and draining. Keep the old process
+available on its original port during the rollback window.
+
+Use a stable control directory. Keep the database, uploads, backups,
+secrets and a shared broker outside replaceable release directories.
+Do not launch two independent broker owners against the same data dir.
+Both releases should use the same external broker address. Use versioned
+cache namespaces for incompatible response formats. Keep old queue
+consumers compatible or version the queue and drain old jobs separately.
+
+## Configure the operator-controlled proxy
+
+Add to `sunstrike.toml` alongside `[database]` (see `sunstrike docs database`):
+
+```toml
+[deploy]
+root = "/srv/shop"
+health_path = "/health/ready"
+hook = "/srv/shop/bin/switch-proxy"
+```
+
+The default root is `.sunstrike` and the default path is `/health`.
+All operators must use the same root and live database. Use absolute
+paths for shared storage and the hook. Create `ROOT/releases/blue` and
+`ROOT/releases/green`. Each must have a `release.json` compatibility
+manifest. Replace these example IDs with actual tested schema revisions:
+
+```json
+{"accepted_revisions":["abc123","def456"]}
+```
+
+The hook is an executable file (an `.exe` on Windows), invoked directly
+as `HOOK RELEASE PORT`, without a shell, with a 15-second timeout. It
+must switch the proxy to the requested loopback port, validate the reload
+and routed release, and return zero only on success. It must be idempotent.
+Do not return success merely for writing a file. The CLI does not install
+or configure a proxy for you. Use a dedicated readiness path that returns
+2xx only when this release can serve traffic, not a SPA fallback. The
+probe does not authenticate the application or follow redirects.
+
+## Ship an expansion
+
+1. Test both builds against the expanded schema. Record compatibility in
+   their manifests. Register the initial healthy blue service by running
+   `sunstrike deploy blue --port 8001` before introducing pending changes.
+2. Generate on development only. Review and test the exact migrations on
+   staging. `sunstrike deploy --dry-run` shows the schema plan. When a
+   release is registered, its manifest must accept the target before
+   `db migrate` can apply it. Migrate explicitly as in `sunstrike docs database`.
+3. Start green separately. Check it directly, switch and verify the proxy:
+
+```sh
+sunstrike deploy green --port 8002 --dry-run
+sunstrike deploy green --port 8002
+sunstrike releases
+```
+
+The candidate preview checks the manifest, port, hook file and direct
+readiness without running the hook or changing routing. Pending migrations
+block activation. Keep the old build compatible while new writes arrive.
+If necessary run `sunstrike rollback`. The previous service must still
+be healthy and explicitly accept the **current** database revision. No
+database restore, down migration, deletion or queue replay is performed.
+
+Successful switches are recorded in `ROOT/release-state.json` by atomic
+file replacement. A hook or state-write failure attempts to switch back
+when a previous target exists. The proxy and file cannot commit atomically:
+if interrupted, the first switch fails, or compensation fails, verify the
+actual route and reconcile state manually before another operation.
+
+For a rename, add a nullable column, support both versions, backfill in
+batches, reconcile concurrent writes and verify counts. Retire old writers
+and wait out rollback before separately reviewing removal. Never combine
+an incompatible contraction with a traffic switch.
+
+---
+
 # Sunstrike recipes
 
 Each API example can stand alone as `main.py`. Stop the previous stack before
@@ -795,7 +1072,7 @@ with Broker(port=6380) as broker:
    ID. A null result means pending, missing or expired. Stop polling on timeout.
 
 The worker acknowledges only after the handler returns. Set a model timeout
-shorter than the lease and supervise the worker: exceptions exit the loop.
+and supervise the worker. Check `ai/generate:dead` after exhausted retries.
 `nx=True` protects an existing result, not the model call. Pass the job ID as
 a provider idempotency key where supported. For real users, authorise result
 access, send sensitive prompts in request bodies and persist job status and
@@ -895,8 +1172,9 @@ direct storage, queue and invalidation calls can raise errors.
   channels or raw `command` arguments.
 - Depth includes delayed and leased jobs. `take` can return `None` even when
   depth is positive. `once=True` polls once rather than waiting for work.
-- A handler exception stops the Python worker. Restart it after addressing the
-  error. An expired lease allows redelivery. Acknowledge the current receipt,
+- Check `<queue>:dead` for exhausted retries. In one-shot mode without
+  explicit retries, handler exceptions propagate. An expired lease allows
+  redelivery. Acknowledge the current receipt,
   not a job ID. An ACK of zero means the receipt is no longer valid.
 - A timeout does not prove a write failed. Avoid blindly repeating enqueues
   or increments. Use stable job IDs and idempotent side effects.
@@ -912,13 +1190,23 @@ Subscribe before publishing. `subscribe` receives channel messages; `watch`
 reports key changes by prefix. Reconnect and fetch current state after a
 disconnect. Neither subscription is a durable event log.
 
+## Database updates
+
+`--data-dir` is for broker state, not application SQL tables. Confirm the
+database and revision with `sunstrike db current` and `sunstrike db plan`.
+If these commands are missing, check your wheel version. Install the `db`
+or `postgres` extra from the same wheel if dependencies are missing.
+Do not create a fresh file to resolve a missing production database, stamp
+an unknown schema, or edit an applied revision. See `sunstrike docs database`.
+`sunstrike rollback` switches code, not data. See `sunstrike docs deploy`.
+
 ## Unsupported APIs and deployment assumptions
 
 - Use `@sun.cache`, not `@sun.cached`. There is no `@sun.limit`, `@sun.every`,
   `sun.rate_limit`, `sun.sessions`, `sun.realtime`, `sun.task` or `sun.worker`.
   Use framework session middleware, application WebSockets or SSE and a
   separate job consumer. See `sunstrike docs recipes`.
-- Python `AsyncBroker` has no `subscribe`, `watch` or `worker`. Use `take`
+- Python `AsyncBroker` has no `subscribe` or `watch`. Use `worker` or `take`
   and `ack` for async processing. Keep blocking `Broker` subscriptions off
   the event loop. Raw `command` rejects `USE`, `SUBSCRIBE` and `WATCH`.
 - RESP is a wire format, not full Redis compatibility. Check
@@ -964,15 +1252,23 @@ watch filters and queues client-side, but leaves channel names literal. Wire-lev
 
 | Command | Reply |
 | --- | --- |
-| `QPUSH queue payload [DELAY duration]` | Job ID. Delayed jobs do not block ready jobs. |
+| `QPUSH queue payload [DELAY duration] [DEDUP key]` | Job ID. A nonempty key returns the existing outstanding ID on that queue without replacing its payload or delay. |
 | `QTAKE queue [LEASE duration]` | `[receipt, payload]` or null immediately. Default lease: 30 seconds. |
+| `QID queue receipt` | Original push ID for a live delivery, otherwise null. |
+| `QRENEW queue receipt duration` | Set a live lease to this duration from now. Returns `1` on success, `0` if stale or wrong queue. |
+| `QFAIL queue receipt retries delay deadQueue` | Atomically schedule another attempt (`1`) or move to a different queue (`2`). Returns `0` for a stale or mismatched receipt. |
 | `QACK queue receipt` | `1` for a live receipt on this queue, otherwise `0`. |
 | `QLEN queue` | Total ready, delayed, and leased jobs. |
 
 Ready jobs are FIFO. Expired leases rejoin the tail. **Acknowledge the receipt
 from `QTAKE`, not the ID from `QPUSH`.** Each new delivery gets a new receipt.
-Choose a lease longer than the handler's expected runtime. There is no retry
-limit or dead-letter queue; a failing job can return indefinitely.
+`QFAIL` counts reported failures, not lease expirations. `retries` (0-1000)
+is the number of additional attempts. The first retry waits `delay`, then
+the delay doubles up to 365 days. The push ID survives retries and transfer.
+ACK or transfer releases the source deduplication key. Transfer resets the
+failure count. Under `USE`, both queue names are relative. A rejected
+transfer (e.g. a longer name exceeds the byte budget) leaves the lease intact.
+Worker death or loss of a reply can still result in duplicate work.
 
 ## Live events
 
@@ -1000,23 +1296,28 @@ be disconnected; no event history is retained.
 
 ## Operating limits
 
-- Server: `./build/sunstrike [--port 6380] [--socket PATH] [--data-dir PATH] [--max-bytes N]`.
+- Server: `./build/sunstrike [--port 6380] [--socket PATH] [--data-dir PATH] [--max-bytes N] [--max-clients N]`.
   Port `0` selects a free port. The CLI takes `--port` before the command.
 - `--socket PATH` adds an owner-only Unix socket alongside loopback TCP. Use
   `./build/sunstrike-cli --socket PATH PING`. Existing socket paths are not overwritten.
-- One `poll` loop, 128 connected clients. Requests are
+- One poll loop, `--max-clients` defaults to 128 (1-65535, subject to OS limits).
+  TCP and Unix connections share this limit. Requests are
   RESP2 arrays of 1–16 bulk strings, up to 1 MiB including framing. No inline
   protocol, `HELLO`, RESP3, `SELECT`, or transactions. Disable transactions
   when using redis-py pipelines. List replies are limited to 8 MiB; use a prefix.
 - Logical storage charge: 32 bytes per key or job plus the byte lengths of
-  its name and value or payload. Zero means unlimited. Indexes, network buffers
+  its name, value or payload and optional deduplication key. Zero means unlimited. Indexes, network buffers
   and temporary snapshots require additional memory. `GET` and `SET` refresh LRU.
 - Use a dedicated local filesystem directory for persistence. Checkpoints occur
-  on `SAVE`, graceful shutdown, and when the journal would reach 16 MiB.
+  at startup after recovery, on `SAVE`, graceful shutdown, and when the
+  journal would reach 16 MiB. Each mutation commits a checksummed v3 operation
+  frame before the reply. Reads update recency on the next commit.
   A truncated final record is discarded on recovery; checksum failures stop startup.
   A lost reply does not prove a write failed. Check state before retrying.
-  The new reader supports v1 images and v2 deltas. Do not downgrade a data
-  directory with pending deltas to a v1-only reader.
+  The reader accepts old snapshots, v1 images and v2 deltas. **Before upgrading**
+  stop the previous server and copy the entire directory. Startup writes a new
+  snapshot format. Older servers cannot open it. Never run two versions on the
+  same directory. An old copy does not include writes since the upgrade.
 
 ---
 
@@ -1063,13 +1364,17 @@ string. Use positive integers with `ms`, `s`, `m`, `h` or `d` (max `365d`).
   whether removed. `pttl(key)` returns milliseconds, -1 persistent or -2 absent.
 - `push(queue, payload, options?)` sends text; `enqueue` JSON-stringifies
   instead and rejects an undefined JSON result. Both return a numeric push
-  ID. `PushOptions.delay` defaults to immediate delivery.
+  ID. `PushOptions.delay` defaults to immediate delivery. `deduplicationKey`
+  coalesces outstanding jobs within a queue until ACK or dead-letter transfer.
 - `take(queue, options?)` polls for a `Job` (`receipt: number`, `payload:
   string`) or `null`. `TakeOptions.lease` defaults to 30 seconds on the server.
   `ack(queue, receipt)` returns `true` only for a live lease on that queue.
   Use the receipt, not the push ID. Expiry permits redelivery with a new
   receipt. `depth(queue)` counts ready, delayed and leased jobs.
-- `workOnce<T>(queue, handler, options?)` uses `TakeOptions`. It returns
+- `jobId(queue, receipt)` returns the original ID or null. `renew(queue,
+  receipt, lease)` renews from now. `fail(queue, receipt, options?)` reports
+  failure (0 stale, 1 retry, 2 dead-letter transfer).
+- `workOnce<T>(queue, handler, options?)` uses `TakeOptions` and `RetryOptions`. It returns
   `false` if idle. Otherwise it parses JSON, awaits `Handler<T>(payload, job)`
   (`void` or `Promise<void>`), acknowledges and returns `true`. `T` defaults
   to `unknown` and is not validated. Parsing or handler errors skip the ack;
@@ -1078,6 +1383,11 @@ string. Use positive integers with `ms`, `s`, `m`, `h` or `d` (max `365d`).
   adds `once` (default false), `pollMs` (100, idle only) and `signal`
   (`AbortSignal`). Once mode returns the single poll result. Aborting stops
   the loop with `false`, not an interruption of an active handler.
+  Workers renew leases while awaiting the handler. Continuous mode retries
+  JSON and handler errors three times by default with exponential backoff
+  from 1s, then moves the job to `<queue>:dead`. Configure `retries`,
+  `retryDelay`, `deadLetter`. One-shot calls propagate errors unless retries
+  are explicit. A blocked event loop prevents lease renewal.
 
 ## Live streams and errors
 
@@ -1144,6 +1454,10 @@ It polls the ready FIFO and returns `std::optional<sunstrike::Job>` with
 a fresh `std::uint64_t receipt` and string `payload`, or `std::nullopt`.
 `ack(queue, receipt)` removes a live delivery and returns true only on
 success. A push ID is not a receipt. Expired leases allow redelivery.
+`renew(queue, receipt, lease)` extends a live delivery from now.
+`fail(queue, receipt, retries, delay, dead)` returns 0 for stale, 1 for
+retry or 2 for transfer. `push` accepts a fourth argument for outstanding
+deduplication; `job_id(queue, receipt)` looks up the stable push ID.
 `depth(queue)` counts ready, delayed and leased jobs. ID exhaustion throws
 `std::overflow_error`.
 
@@ -1151,7 +1465,7 @@ success. A push ID is not a receipt. Expired leases allow redelivery.
 
 `sweep()` expires keys and promotes due delays and expired leases. Call it
 before `bytes()` for current logical usage: 32 bytes plus name and data
-lengths per key or job. `set_limit(bytes)` sets a shared budget (zero is
+lengths per key or job including any deduplication key. `set_limit(bytes)` sets a shared budget (zero is
 unlimited, the default). Pressure evicts least recently used keys, never
 jobs. Impossible writes or limits below job usage throw `std::length_error`.
 
@@ -1186,7 +1500,7 @@ Use `subscribe` or `watch` to obtain a Subscription. Import `Assets` from
 - `await Sunstrike.delete(key: str) -> int` Delete the key and return 1 if it existed, otherwise 0.
 - `await Sunstrike.incr(key: str, amount: int=1) -> int` Add to a counter and return its new value, starting from zero.
 - `await Sunstrike.expire(key: str, ttl: str | int) -> int` Set expiry as a duration or integer seconds and return 0 if absent.
-- `await Sunstrike.enqueue(queue: str, payload: _Payload, delay: str | None=None) -> int` Queue a JSON-encoded payload and return the job ID.
+- `await Sunstrike.enqueue(queue: str, payload: _Payload, delay: str | None=None, *, deduplication_key: str | None=None) -> int` Queue a JSON-encoded payload and return the job ID.
 - `await Sunstrike.publish(channel: str, message: str) -> int` Publish to a literal channel and count subscribers accepting delivery.
 - `Sunstrike.cache(ttl: str='1m', *, stale: str | None=None, tag: str | None=None) -> Callable[[_Endpoint], _Endpoint]` Cache public, side-effect-free GET responses. Place below @app.get.
 - `Sunstrike.static(path: str, *, directory: str | PathLike[str], cache_ttl: str | int | None=None, compress: bool=True) -> None` Mount a public directory with optional compression and browser caching.
@@ -1204,11 +1518,15 @@ Use `subscribe` or `watch` to obtain a Subscription. Import `Assets` from
 - `await AsyncBroker.pttl(key: str) -> int` Return milliseconds left, -1 for no expiry or -2 for a missing key.
 - `await AsyncBroker.incr(key: str, amount: int=1) -> int` Add to a counter and return its new value, starting from zero.
 - `await AsyncBroker.expire(key: str, ttl: str | int) -> int` Set a duration such as '500ms' or an integer number of seconds.
-- `await AsyncBroker.push(queue: str, payload: str, delay: str | None=None) -> int` Queue a string with an optional delay and return the job ID.
+- `await AsyncBroker.push(queue: str, payload: str, delay: str | None=None, *, deduplication_key: str | None=None) -> int` Queue a string with an optional delay and return the job ID.
 - `await AsyncBroker.take(queue: str, lease: str | None=None) -> Job | None` Lease a ready job or return None immediately.
 - `await AsyncBroker.ack(queue: str, receipt: int) -> int` Acknowledge a delivery and return 1 for a live receipt, otherwise 0.
+- `await AsyncBroker.job_id(queue: str, receipt: int) -> int | None` Return the original push ID for a live receipt.
+- `await AsyncBroker.renew(queue: str, receipt: int, lease: str='30s') -> int` Renew a live lease from now; return 0 for a stale receipt.
+- `await AsyncBroker.fail(queue: str, receipt: int, *, retries: int=3, retry_delay: str='1s', dead_letter: str | None=None) -> int` Return 1 for retry, 2 for dead-letter transfer or 0 for a stale receipt.
+- `await AsyncBroker.worker(queue: str, handler: Callable[[Any], Awaitable[object]], *, once: bool=False, lease: str='30s', poll_interval: float=0.1, retries: int | None=None, retry_delay: str='1s', dead_letter: str | None=None) -> bool` Run an async JSON handler with lease renewal and bounded failure retries.
 - `await AsyncBroker.depth(queue: str) -> int` Count ready, delayed and leased jobs.
-- `await AsyncBroker.enqueue(queue: str, payload: _Payload, delay: str | None=None) -> int` Queue a JSON-encoded payload and return the job ID.
+- `await AsyncBroker.enqueue(queue: str, payload: _Payload, delay: str | None=None, *, deduplication_key: str | None=None) -> int` Queue a JSON-encoded payload and return the job ID.
 - `await AsyncBroker.publish(channel: str, message: str) -> int` Publish to a literal channel and count subscribers accepting delivery.
 
 ## Broker
@@ -1220,16 +1538,19 @@ Use `subscribe` or `watch` to obtain a Subscription. Import `Assets` from
 - `Broker.set(key: str, value: str, ttl: str | None=None, nx: bool=False) -> bool` Store a value, returning False if nx prevents an overwrite.
 - `Broker.delete(key: str) -> int` Delete the key and return 1 if it existed, otherwise 0.
 - `Broker.pttl(key: str) -> int` Return milliseconds left, -1 for no expiry or -2 for a missing key.
-- `Broker.push(queue: str, payload: str, delay: str | None=None) -> int` Queue a string with an optional delay and return the job ID.
+- `Broker.push(queue: str, payload: str, delay: str | None=None, *, deduplication_key: str | None=None) -> int` Queue a string with an optional delay and return the job ID.
 - `Broker.take(queue: str, lease: str | None=None) -> Job | None` Lease a ready job or return None immediately.
 - `Broker.ack(queue: str, receipt: int) -> int` Acknowledge a delivery and return 1 for a live receipt, otherwise 0.
+- `Broker.job_id(queue: str, receipt: int) -> int | None` Return the original push ID for a live receipt.
+- `Broker.renew(queue: str, receipt: int, lease: str='30s') -> int` Renew a live lease from now; return 0 for a stale receipt.
+- `Broker.fail(queue: str, receipt: int, *, retries: int=3, retry_delay: str='1s', dead_letter: str | None=None) -> int` Return 1 for retry, 2 for dead-letter transfer or 0 for a stale receipt.
 - `Broker.depth(queue: str) -> int` Count ready, delayed and leased jobs.
 - `Broker.publish(channel: str, message: str) -> int` Publish to a literal channel and count subscribers accepting delivery.
 - `Broker.subscribe(channel: str) -> Subscription` Stream [message, channel, payload] events for a literal channel.
 - `Broker.watch(prefix: str='') -> Subscription` Stream [change, key, action] events matching the namespaced prefix.
-- `Broker.enqueue(queue: str, payload: _Payload, delay: str | None=None) -> int` Queue a JSON-encoded payload and return the job ID.
+- `Broker.enqueue(queue: str, payload: _Payload, delay: str | None=None, *, deduplication_key: str | None=None) -> int` Queue a JSON-encoded payload and return the job ID.
 - `Broker.task(queue: str) -> Callable[[_Handler], _Handler]` Register a synchronous handler for decoded JSON jobs on this queue.
-- `Broker.worker(queue: str, *, once: bool=False, lease: str='30s', poll_interval: float=0.1) -> bool` Run until interrupted, acknowledging jobs after the handler succeeds.
+- `Broker.worker(queue: str, *, once: bool=False, lease: str='30s', poll_interval: float=0.1, retries: int | None=None, retry_delay: str='1s', dead_letter: str | None=None) -> bool` Renew active leases and acknowledge on success; continuous workers retry failures.
 
 ## Subscription
 

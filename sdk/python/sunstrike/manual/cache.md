@@ -36,15 +36,16 @@ Both decorators default to `ttl="1m"` (also positional) and `tag=None`
 
 `X-Sunstrike-Cache` describes the HTTP lookup:
 
-- `MISS`: a worker acquired the lease and ran the handler. This does not
-  guarantee storage. Other workers poll for `wait=2.0` seconds by default,
-  then run uncached. Choose a `Sunstrike` lease longer than the expected
+- `MISS`: a worker acquired the lease and stored the result. Waiters follow
+  one lease for up to `wait=2.0` seconds by default. If it ends without
+  a cached result, they run uncached. Choose a `Sunstrike` lease longer than the expected
   work (default `lease="15s"`). Expiry or eviction can duplicate work.
 - `HIT`: replay the stored body and headers without calling the handler.
 - `STALE`: after TTL, serve old bytes during the extra window. The lease
   owner refreshes after sending the body, not on a timer. Refresh failure
   does not extend expiry.
-- `BYPASS`: lookup failure, contention timeout or unsuitable response.
+- `BYPASS`: lookup or write failure, contention timeout or unsuitable response.
+  A failed write triggers a best-effort release of that owner's lock only.
   Early skips may omit the header. Cache failures do not retry the handler
   or suppress its errors.
 

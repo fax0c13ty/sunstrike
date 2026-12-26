@@ -16,7 +16,73 @@ sunstrike serve app.main:app --app-dir backend --frontend web/dist
 Stop a running stack before starting another on its ports. `dev` starts
 Uvicorn, the broker, Studio and optionally project-local Vite. `serve`
 mounts a built public SPA through FastAPI. Node is needed for Vite or a
-frontend build, not for serving dist. Neither command deploys a public site.
+frontend build, not for serving dist. Neither command deploys a public site
+or migrates a database. See `sunstrike docs database` for the optional `db`
+and `backup` commands and `sunstrike docs deploy` for local proxy switches.
+
+## Run a worker
+
+Run `sunstrike worker tasks:render render --broker-port 6380` in a separate
+terminal. `tasks.py` in the current project must export a regular or async
+function `render(job)` accepting one JSON value. Importing the module must
+not start a worker. Use `--namespace demo` only if the producer uses that
+queue prefix. `--broker-port` defaults to `SUNSTRIKE_PORT` or 6380.
+
+Options: `--lease 30s`, `--retries 3`, `--retry-delay 1s`, `--dead-letter
+render:dead`. `--once` polls once and reports handler errors unless `--retries`
+was explicitly supplied. Stop this process with Ctrl+C. See `sunstrike docs queues`.
+
+## Manage local stacks
+
+```sh
+sunstrike dev -d
+sunstrike status
+sunstrike ps --json
+sunstrike logs --lines 30
+sunstrike logs -f
+sunstrike restart
+sunstrike stop
+```
+
+`dev -d` and `serve -d` (`--detach`) wait for broker readiness and HTTP
+listeners, then return to the shell. Check application readiness separately
+with `doctor`. Detached stacks do not automatically start on login or
+reboot. Use an external process manager for production workloads.
+
+`ps` lists this user's registered local stacks across project directories.
+`status` shows the current project's supervisor uptime in seconds, PID,
+ports and service PIDs. Both accept `--json`. The process state is not a
+health check. `degraded` means at least one service is down or recovering.
+When several stacks share a directory, select a stack by FastAPI port
+with `--port` on `status`, `logs`, `restart` or `stop`.
+
+`logs` shows the last 100 lines of a running stack. Use `-n N` or
+`--lines N` to change the count and `-f` or `--follow` to stream updates.
+Ctrl+C stops following only. Both foreground and background stacks capture
+service output in a temporary local log that resets at 2 MiB and is removed
+on normal shutdown. Do not print secrets or rely on it as a durable log.
+
+`restart` stops and relaunches managed Uvicorn, Studio and Vite processes
+with their original arguments, environment and ports. It does not restart
+the broker or clear queues or caches. HTTP requests may be interrupted.
+If a new app fails to start, inspect `logs`, correct it and retry `restart`.
+Use `stop` and a new launch to change options or restart the broker itself.
+
+## Stop a stack
+
+Press Ctrl+C in the original terminal or run `sunstrike stop` as the same
+user from the directory where you launched `dev` or `serve`. The command
+waits up to 45 seconds for the supervisor to shut down managed services,
+stopping the broker last. Intentional shutdown does not trigger a restart.
+If multiple stacks match, use `sunstrike stop --port 8000` with the actual
+FastAPI port printed at startup, not the broker or Vite port.
+
+With no matching stack, plain `stop` does nothing; a missing explicit port
+returns a nonzero status. Local registrations in `~/.sunstrike/run` require
+a writable home directory and file locking. Older supervisors and standalone
+brokers are not registered. Stop them from their original terminals.
+External queue consumers and independently deployed applications are not
+managed by this command. In-memory broker data is lost on shutdown.
 
 ## Discovery
 
@@ -50,6 +116,7 @@ rules before the general proxy. Serve does not run Vite rewrites.
 | `--binary PATH` | Native broker executable. Overrides `SUNSTRIKE_BINARY`. |
 | `--data-dir DIR` | Dedicated persistence directory, one process at a time. Off by default. |
 | `--max-bytes N` | Logical budget, 0 for unlimited. LRU can evict KV, not queued jobs. Not an RSS cap. |
+| `--max-clients N` | Shared broker connection limit (1-65535, default 128), subject to OS limits. |
 | `--frontend DIR` | Vite project in dev, built public directory with index.html in serve. |
 | `--api-prefix PATH` | Default `/api`. Vite proxy boundary or SPA fallback exclusion. Requires a frontend. Does not rename routes. |
 | `--reload` | Dev only. One HTTP worker, Python reload. |

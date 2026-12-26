@@ -55,8 +55,9 @@ direct storage, queue and invalidation calls can raise errors.
   channels or raw `command` arguments.
 - Depth includes delayed and leased jobs. `take` can return `None` even when
   depth is positive. `once=True` polls once rather than waiting for work.
-- A handler exception stops the Python worker. Restart it after addressing the
-  error. An expired lease allows redelivery. Acknowledge the current receipt,
+- Check `<queue>:dead` for exhausted retries. In one-shot mode without
+  explicit retries, handler exceptions propagate. An expired lease allows
+  redelivery. Acknowledge the current receipt,
   not a job ID. An ACK of zero means the receipt is no longer valid.
 - A timeout does not prove a write failed. Avoid blindly repeating enqueues
   or increments. Use stable job IDs and idempotent side effects.
@@ -72,13 +73,23 @@ Subscribe before publishing. `subscribe` receives channel messages; `watch`
 reports key changes by prefix. Reconnect and fetch current state after a
 disconnect. Neither subscription is a durable event log.
 
+## Database updates
+
+`--data-dir` is for broker state, not application SQL tables. Confirm the
+database and revision with `sunstrike db current` and `sunstrike db plan`.
+If these commands are missing, check your wheel version. Install the `db`
+or `postgres` extra from the same wheel if dependencies are missing.
+Do not create a fresh file to resolve a missing production database, stamp
+an unknown schema, or edit an applied revision. See `sunstrike docs database`.
+`sunstrike rollback` switches code, not data. See `sunstrike docs deploy`.
+
 ## Unsupported APIs and deployment assumptions
 
 - Use `@sun.cache`, not `@sun.cached`. There is no `@sun.limit`, `@sun.every`,
   `sun.rate_limit`, `sun.sessions`, `sun.realtime`, `sun.task` or `sun.worker`.
   Use framework session middleware, application WebSockets or SSE and a
   separate job consumer. See `sunstrike docs recipes`.
-- Python `AsyncBroker` has no `subscribe`, `watch` or `worker`. Use `take`
+- Python `AsyncBroker` has no `subscribe` or `watch`. Use `worker` or `take`
   and `ack` for async processing. Keep blocking `Broker` subscriptions off
   the event loop. Raw `command` rejects `USE`, `SUBSCRIBE` and `WATCH`.
 - RESP is a wire format, not full Redis compatibility. Check

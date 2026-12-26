@@ -104,7 +104,7 @@ with Broker(port=6380) as broker:
    ID. A null result means pending, missing or expired. Stop polling on timeout.
 
 The worker acknowledges only after the handler returns. Set a model timeout
-shorter than the lease and supervise the worker: exceptions exit the loop.
+and supervise the worker. Check `ai/generate:dead` after exhausted retries.
 `nx=True` protects an existing result, not the model call. Pass the job ID as
 a provider idempotency key where supported. For real users, authorise result
 access, send sensitive prompts in request bodies and persist job status and

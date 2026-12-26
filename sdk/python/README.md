@@ -7,6 +7,14 @@ Use `sunstrike docs` for the offline [manual](sunstrike/manual/llms.txt) or
 the manual and `sunstrike init --ai` but not the native executables or Studio.
 Install the full team wheel instead if you want the complete stack.
 
+## Schema upgrades
+
+Install this SDK with `python -m pip install '.[db]'` for SQLite or
+`'.[postgres]'` for PostgreSQL (also install `pg_dump` and `pg_restore`).
+See `sunstrike docs database` for reviewed Alembic migrations and snapshots,
+`sunstrike docs deploy` for code-only rollback and the
+[FastAPI walkthrough](../../examples/safe-update/README.md) for a data-preserving update.
+
 ## Async client
 
 ```python
@@ -59,9 +67,13 @@ with Broker(port=6380, namespace="demo") as db:
 
 Keys, watch prefixes and queues get `demo/`; channels are literal. Use UTF-8
 strings for raw values. `get` and nonblocking `take` return `None` on a miss.
-`enqueue` encodes one JSON value for a synchronous handler. Without `once=True`
-the worker polls continuously. Exceptions propagate without acknowledgment;
-jobs can return after lease expiry, so make handlers idempotent.
+`enqueue` encodes one JSON value. Pass `deduplication_key="welcome:42"` to
+coalesce submissions while outstanding. For async jobs use
+`await db.worker("welcome", handler)` on `AsyncBroker`. Continuous workers
+renew leases, retry JSON and handler failures three times with exponential
+backoff, then transfer to `welcome:dead`. Set `retries`, `retry_delay` and
+`dead_letter` to override. One-shot handlers propagate exceptions unless
+`retries` is explicit. Make handlers idempotent even with renewal.
 
 Each subscription waits for acknowledgment before returning and owns a separate
 socket. Iterate with `for event in messages` and use `with` or `close()` for

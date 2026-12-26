@@ -4,13 +4,15 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "sunstrike"
-version = "1.4.0"
+version = "1.6.0"
 description = "Sunstrike sync and async clients, FastAPI caching and local development tools"
 requires-python = ">=3.10"
 dependencies = ["tomli>=2; python_version < '3.11'", "psutil>=6; sys_platform == 'win32'"]
 readme = "README.md"
 
 [project.optional-dependencies]
+db = ["SQLAlchemy>=2,<3", "alembic>=1.16,<2", "filelock>=3.13,<4"]
+postgres = ["SQLAlchemy>=2,<3", "alembic>=1.16,<2", "filelock>=3.13,<4", "psycopg[binary]>=3.2,<4"]
 fastapi = ["fastapi>=0.115,<1", "uvicorn>=0.30,<1", "brotli>=1.1", "websockets>=14,<17"]
 test = ["httpx>=0.27,<1"]
 

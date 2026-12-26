@@ -1,0 +1,46 @@
+name: PostgreSQL integration
+
+on: [push, pull_request, workflow_dispatch]
+
+permissions:
+  contents: read
+
+jobs:
+  postgres:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: sunstrike_ci
+          POSTGRES_PASSWORD: ci_only
+          POSTGRES_DB: sunstrike_ci_${{ github.run_id }}
+        ports:
+          - 5432/tcp
+        options: >-
+          --health-cmd "pg_isready -U sunstrike_ci -d sunstrike_ci_${{ github.run_id }}"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install PostgreSQL 16 backup tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y postgresql-client-16
+          echo /usr/lib/postgresql/16/bin >> "$GITHUB_PATH"
+      - name: Install SDK and database dependencies
+        run: |
+          python -m pip install 'sdk/python[postgres]'
+      - name: Exercise migrations, backup and restore
+        env:
+          SUNSTRIKE_ISOLATED_POSTGRES_CI: '1'
+          SUNSTRIKE_POSTGRES_PORT: ${{ job.services.postgres.ports[5432] }}
+        run: |
+          pg_dump --version
+          pg_restore --version
+          python tests/postgres.py
