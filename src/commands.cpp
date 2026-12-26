@@ -17,8 +17,10 @@ constexpr auto help =
     "PING [message]\nSET key value [TTL duration | EX seconds | PX milliseconds] [NX]\n"
     "GET key\nGETDEL key\nDEL key\nEXISTS key\nPTTL key\nEXPIRE key duration\n"
     "INCR key\nINCRBY key amount\nDELIF key expected\nSETIF lockKey token dataKey value TTL duration\n"
-    "OBSERVE route elapsed_us status bytes cache\nMETRICS\nDBSIZE\nQPUSH queue payload [DELAY duration]\n"
+    "OBSERVE route elapsed_us status bytes cache\nMETRICS\nDBSIZE\nQPUSH queue payload [DELAY duration] [DEDUP key]\n"
+    "QID queue receipt\n"
     "QTAKE queue [LEASE duration]\nQACK queue receipt\nQLEN queue\n"
+    "QRENEW queue receipt duration\nQFAIL queue receipt retries delay deadQueue\n"
     "USE path | USE /\nKEYS [prefix]\nQUEUES [prefix]\nSTATS\nSAVE\n"
     "PUBLISH channel message\nSUBSCRIBE channel\nWATCH key-prefix\n"
     "Duration: positive integer + ms, s, m, h or d (max 365d)";
@@ -106,6 +108,7 @@ std::string dispatch(Runtime& runtime, Session& session, std::vector<std::string
     if (matches(cmd, "SAVE") && n == 1) {
         if (!runtime.journal) return "-ERR start with --data-dir to enable snapshots\r\n";
         runtime.journal->checkpoint(broker.dump());
+        broker.take_changes();
         return "+OK\r\n";
     }
     if (matches(cmd, "DBSIZE") && n == 1)
@@ -184,11 +187,29 @@ std::string dispatch(Runtime& runtime, Session& session, std::vector<std::string
         dirty = true;
         return "+OK\r\n";
     }
-    if (matches(cmd, "QPUSH") && (n == 3 || (n == 5 && matches(a[3], "DELAY")))) {
-        auto delay = n == 5 ? duration(a[4]) : std::optional<Millis>{0ms};
-        if (!delay) return bad_time;
+    if (matches(cmd, "QPUSH") && (n == 3 || n == 5 || n == 7)) {
+        Millis delay{};
+        std::string dedup;
+        for (std::size_t i = 3; i < n; i += 2) {
+            if (matches(a[i], "DELAY") && delay == 0ms) {
+                auto value = duration(a[i + 1]);
+                if (!value) return bad_time;
+                delay = *value;
+            } else if (matches(a[i], "DEDUP") && dedup.empty() && !a[i + 1].empty()) {
+                dedup = a[i + 1];
+            } else return syntax;
+        }
+        if (!dedup.empty()) {
+            if (auto id = broker.outstanding_id(a[1], dedup)) return integer(*id);
+        }
         dirty = true;
-        return integer(broker.push(a[1], a[2], *delay));
+        return integer(broker.push(a[1], a[2], delay, std::move(dedup)));
+    }
+    if (matches(cmd, "QID") && n == 3) {
+        auto receipt = positive(a[2]);
+        if (!receipt) return syntax;
+        auto id = broker.job_id(a[1], *receipt);
+        return id ? integer(*id) : nil;
     }
     if (matches(cmd, "QTAKE") && (n == 2 || (n == 4 && matches(a[2], "LEASE")))) {
         auto lease = n == 4 ? duration(a[3]) : std::optional<Millis>{30s};
@@ -203,6 +224,26 @@ std::string dispatch(Runtime& runtime, Session& session, std::vector<std::string
         if (!receipt) return syntax;
         dirty = broker.ack(a[1], *receipt);
         return integer(dirty);
+    }
+    if (matches(cmd, "QRENEW") && n == 4) {
+        const auto receipt = positive(a[2]);
+        const auto lease = duration(a[3]);
+        if (!receipt) return syntax;
+        if (!lease) return bad_time;
+        dirty = broker.renew(a[1], *receipt, *lease);
+        return integer(dirty);
+    }
+    if (matches(cmd, "QFAIL") && n == 6) {
+        const auto receipt = positive(a[2]);
+        const auto delay = duration(a[4]);
+        std::int64_t retries{};
+        auto dead = session.prefix + a[5];
+        if (!receipt || !parse_integer(a[3], retries) || retries < 0 || retries > 1000 ||
+            a[5].empty() || dead == a[1]) return syntax;
+        if (!delay) return bad_time;
+        int result = broker.fail(a[1], *receipt, static_cast<unsigned>(retries), *delay, dead);
+        dirty = result != 0;
+        return integer(result);
     }
     if (matches(cmd, "QLEN") && n == 2) return integer(broker.depth(a[1]));
     return syntax;
@@ -224,7 +265,13 @@ std::string execute(Runtime& runtime, Session& session, std::vector<std::string>
     }
     // No reply or event reaches the network until the commit succeeds.
     // Disk failures propagate to main: never continue with divergent state.
-    if (dirty && runtime.journal) runtime.journal->append(runtime.broker.dump());
+    if (dirty && runtime.journal) {
+        auto changes = runtime.broker.take_changes();
+        if (!runtime.journal->append_changes(changes)) {
+            runtime.journal->checkpoint(runtime.broker.dump());
+            runtime.broker.take_changes();
+        }
+    }
     return result;
 }
 } // namespace sunstrike

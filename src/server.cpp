@@ -10,7 +10,6 @@
 #endif
 
 #include <algorithm>
-#include <array>
 #include <cerrno>
 #include <charconv>
 #include <chrono>
@@ -23,11 +22,11 @@
 #include <system_error>
 #include <thread>
 #include <utility>
+#include <vector>
 
 namespace {
 using namespace std::chrono_literals;
 using Clock = std::chrono::steady_clock;
-constexpr std::size_t max_clients = 128;
 constexpr std::size_t max_frame = 1024 * 1024;
 constexpr std::size_t max_reply = 8 * 1024 * 1024;
 constexpr std::size_t io_budget = 64 * 1024;
@@ -197,6 +196,7 @@ struct Client {
 struct Options {
     std::uint16_t port = 6380;
     std::size_t limit = 0;
+    std::size_t max_clients = 128;
     std::string directory;
     std::string socket_path;
 };
@@ -283,15 +283,25 @@ void run(net::Socket listener, const Options& options) {
     if (!options.socket_path.empty()) local.start(options.socket_path);
 
     sunstrike::Broker broker;
-    std::array<Client, max_clients> clients{};
+    std::vector<Client> clients;
     std::optional<sunstrike::Journal> journal;
     if (!options.directory.empty()) {
         journal.emplace(options.directory);
-        if (auto state = journal->load()) broker.restore(*state);
+        std::string changes;
+        auto state = journal->load(changes);
+        if (state || !changes.empty()) {
+            if (!state) state = broker.dump();
+            broker.restore(*state, changes);
+        }
     }
     if (options.limit && broker.bytes() > options.limit)
         throw std::runtime_error("restored data exceeds --max-bytes; increase the limit");
     broker.set_limit(options.limit);
+    if (journal) {
+        // Establish a new replay base after converting interrupted leases to ready jobs.
+        journal->checkpoint(broker.dump());
+        broker.track_changes();
+    }
     auto connected = [&] {
         return std::count_if(clients.begin(), clients.end(), [](const Client& c) { return c.fd != net::invalid; });
     };
@@ -304,7 +314,10 @@ void run(net::Socket listener, const Options& options) {
     broker.on_change = [&](const std::string& key, const std::string& action) {
         broadcast(sunstrike::Stream::changes, key, action);
     };
-    std::array<pollfd, max_clients + 2> fds{};
+    std::vector<pollfd> fds;
+#ifdef _WIN32
+    std::vector<WSAPOLLFD> active;
+#endif
     auto next_sweep = Clock::now() + sweep_interval;
     auto accept_after = Clock::now();
     std::cout << "READY 127.0.0.1:" << ntohs(address.sin_port) << std::endl;
@@ -315,23 +328,24 @@ void run(net::Socket listener, const Options& options) {
             broker.sweep();
             next_sweep = Clock::now() + sweep_interval;
         }
-        bool space = false;
+        std::erase_if(clients, [](const Client& client) { return client.fd == net::invalid; });
+        const auto count_clients = clients.size();
+        fds.resize(count_clients + 2);
         bool ready = false;
         for (std::size_t i = 0; i < clients.size(); ++i) {
             const auto& client = clients[i];
-            space |= client.fd == net::invalid;
             ready |= client.pending && client.output.empty();
             const short interest = client.output.empty() ? POLLIN : POLLOUT;
             fds[i] = {client.fd, interest, 0};
         }
-        const bool accepting = space && now >= accept_after;
-        fds[max_clients] = {accepting ? listener : net::invalid, POLLIN, 0};
-        fds[max_clients + 1] = {accepting ? local.fd() : net::invalid, POLLIN, 0};
+        const bool accepting = count_clients < options.max_clients && now >= accept_after;
+        fds[count_clients] = {accepting ? listener : net::invalid, POLLIN, 0};
+        fds[count_clients + 1] = {accepting ? local.fd() : net::invalid, POLLIN, 0};
         const auto wait = std::chrono::ceil<std::chrono::milliseconds>(next_sweep - Clock::now());
         const int timeout = ready || wait <= 0ms ? 0 : static_cast<int>(wait.count());
 #ifdef _WIN32
         // WSAPoll can report POLLNVAL for unused slots instead of ignoring them.
-        std::array<WSAPOLLFD, max_clients + 2> active;
+        active.resize(fds.size());
         ULONG count = 0;
         for (const auto& item : fds)
             if (item.fd != net::invalid) active[count++] = item;
@@ -359,20 +373,12 @@ void run(net::Socket listener, const Options& options) {
                 client = Client{};
             }
         }
-        for (std::size_t i = max_clients; i < fds.size(); ++i) {
+        for (std::size_t i = count_clients; i < fds.size(); ++i) {
             if (fds[i].fd == net::invalid) continue;
             if (fds[i].revents & (POLLERR | POLLHUP | POLLNVAL))
                 throw std::runtime_error("listener failed");
             if (!(fds[i].revents & POLLIN)) continue;
-            int budget = 16;
-            for (auto& client : clients) {
-                if (stopping || budget == 0) {
-                    break;
-                }
-                if (client.fd != net::invalid) {
-                    continue;
-                }
-                --budget;
+            for (int budget = 16; !stopping && budget && clients.size() < options.max_clients; --budget) {
                 const auto fd = accept(fds[i].fd, nullptr, nullptr);
                 if (fd == net::invalid) {
                     if (!retryable()) {
@@ -382,7 +388,7 @@ void run(net::Socket listener, const Options& options) {
                     break;
                 }
                 if (nonblocking(fd)) {
-                    client.fd = fd;
+                    clients.emplace_back().fd = fd;
                 } else {
                     net::close(fd);
                 }
@@ -400,7 +406,7 @@ void run(net::Socket listener, const Options& options) {
 
 int main(int argc, char** argv) {
     Options options;
-    constexpr auto usage = "usage: sunstrike [--port 6380] [--socket PATH] [--data-dir PATH] [--max-bytes N]\n";
+    constexpr auto usage = "usage: sunstrike [--port 6380] [--socket PATH] [--data-dir PATH] [--max-bytes N] [--max-clients 128]\n";
     for (int i = 1; i < argc; ++i) {
         const std::string_view flag(argv[i]);
         if (flag == "--version") { std::cout << "Sunstrike " SUNSTRIKE_VERSION "\n"; return 0; }
@@ -426,6 +432,7 @@ int main(int argc, char** argv) {
         }
         if (flag == "--port" && number <= 65535) options.port = static_cast<std::uint16_t>(number);
         else if (flag == "--max-bytes") options.limit = number;
+        else if (flag == "--max-clients" && number > 0 && number <= 65535) options.max_clients = number;
         else { std::cerr << usage; return 1; }
     }
     try {

@@ -147,6 +147,56 @@ class Integration(unittest.TestCase):
                 self.assertEqual(self.cli("QLEN", "jobs"), ["1"])
                 self.assertEqual(self.cli("QTAKE", "jobs"), ["(nil)"])
 
+    def test_operation_recovery(self):
+        with tempfile.TemporaryDirectory() as directory:
+            with self.isolated("--data-dir", directory) as server:
+                self.cli("SET", "counter", "20", "TTL", "1h")
+                self.cli("SET", "lock", "key")
+                original = self.cli("QPUSH", "tasks", "broken", "DEDUP", "invoice")
+                old, _ = self.cli("QTAKE", "tasks")
+                self.cli("SAVE")
+                self.assertEqual(self.cli("INCR", "counter"), ["21"])
+                self.assertEqual(self.cli("SETIF", "lock", "key", "cached", "v", "TTL", "1h"), ["1"])
+                self.assertEqual(self.cli("QRENEW", "tasks", old, "1h"), ["1"])
+                self.assertEqual(self.cli("QFAIL", "tasks", old, "1", "1ms", "dead"), ["1"])
+                time.sleep(0.01)
+                self.cli("QPUSH", "tasks", "ok")
+                server.kill()
+                server.wait(3)
+            with self.isolated("--data-dir", directory) as server:
+                self.assertEqual(self.cli("GET", "counter"), ["21"])
+                self.assertGreater(int(self.cli("PTTL", "counter")[0]), 0)
+                self.assertEqual(self.cli("GET", "cached"), ["v"])
+                self.assertEqual(self.cli("EXISTS", "lock"), ["0"])
+                receipt, data = self.cli("QTAKE", "tasks")
+                self.assertEqual(data, "broken")
+                self.assertEqual(self.cli("QID", "tasks", receipt), original)
+                self.assertEqual(self.cli("QPUSH", "tasks", "duplicate", "DEDUP", "invoice"), original)
+                self.assertEqual(self.cli("QRENEW", "tasks", old, "1h"), ["0"])
+                self.assertEqual(self.cli("QFAIL", "tasks", receipt, "1", "1ms", "dead"), ["2"])
+                self.assertEqual(self.cli("QFAIL", "tasks", receipt, "1", "1ms", "dead"), ["0"])
+                server.kill()
+                server.wait(3)
+            with self.isolated("--data-dir", directory):
+                self.assertEqual(self.cli("QLEN", "tasks"), ["1"])
+                self.assertEqual(self.cli("QTAKE", "tasks")[1], "ok")
+                self.assertEqual(self.cli("QTAKE", "dead")[1], "broken")
+                self.assertNotEqual(self.cli("QPUSH", "tasks", "new", "DEDUP", "invoice"), original)
+
+    def test_configured_clients(self):
+        with self.isolated("--max-clients", "160"):
+            sockets = []
+            try:
+                for _ in range(140):
+                    sock = self.connect()
+                    sockets.append(sock)
+                    sock.sendall(frame(b"PING"))
+                    with sock.makefile("rb") as stream:
+                        self.assertEqual(stream.readline(), b"+PONG\r\n")
+            finally:
+                for sock in sockets:
+                    sock.close()
+
     def test_namespaces(self):
         with self.isolated():
             commands = ("USE a\nSET k v\nQPUSH q task\nUSE b\nGET k\nQLEN q\n"

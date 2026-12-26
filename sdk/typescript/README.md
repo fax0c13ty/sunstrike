@@ -46,5 +46,9 @@ or strings like `2m`. `pttl` returns milliseconds, -1 for persistent or -2 for a
 
 Pair JSON `enqueue` with `worker`. `once` returns whether a job was processed;
 otherwise the worker polls until stopped with `{ signal }` or `db.close()`.
-Handlers run before ACK. Errors propagate without ACK, so make handlers
-idempotent for redelivery after lease expiry. Type arguments don't validate JSON.
+Workers renew leases while handlers run. Continuous workers retry JSON or
+handler failures three times (1s, 2s, 4s), then transfer to `<queue>:dead`.
+Configure `retries`, `retryDelay` and `deadLetter`. One-shot calls propagate
+errors without ACK unless retries are explicit. `deduplicationKey` on enqueue
+only covers outstanding work. Make handlers idempotent and avoid blocking
+the event loop. Type arguments don't validate JSON.

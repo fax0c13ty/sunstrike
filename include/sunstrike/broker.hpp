@@ -49,13 +49,21 @@ public:
     // Restore replaces data atomically, retaining the local limit and
     // observer. No notifications during restore. Leases become ready.
     std::string dump();
-    void restore(std::string_view snapshot);
+    void restore(std::string_view snapshot, std::string_view changes = {});
+    void track_changes() { tracking_ = true; committed_access_ = access_; }
+    std::string take_changes();
 
     // Push IDs and lease receipts are distinct. Only a live receipt can be acked.
     std::uint64_t push(std::string queue, std::string payload,
-                       Duration delay = Duration::zero());
+                       Duration delay = Duration::zero(), std::string dedup = {});
+    std::optional<std::uint64_t> outstanding_id(const std::string& queue, const std::string& key) const;
+    std::optional<std::uint64_t> job_id(const std::string& queue, std::uint64_t receipt);
     std::optional<Job> take(const std::string& queue, Duration lease);
     bool ack(const std::string& queue, std::uint64_t receipt);
+    bool renew(const std::string& queue, std::uint64_t receipt, Duration lease);
+    // 0: stale receipt, 1: retry scheduled, 2: moved to dead-letter queue.
+    int fail(const std::string& queue, std::uint64_t receipt, unsigned retries,
+             Duration delay, const std::string& dead);
     std::size_t depth(const std::string& queue) const;
     std::vector<std::string> queues(const std::string& prefix);
     void sweep();
@@ -66,6 +74,9 @@ private:
     static Time deadline(Time now, Duration duration);
     void expire_keys(Time now);
     void promote(Time now);
+    bool tracking_ = false;
+    std::string changes_;
+    static std::uint64_t absolute_time(Time time);
 
     struct Entry {
         std::string value;
@@ -77,6 +88,7 @@ private:
     std::set<std::pair<Time, std::string>> expiries_;
     std::map<std::uint64_t, std::string> lru_;
     std::uint64_t access_ = 0;
+    std::uint64_t committed_access_ = 0;
     std::size_t bytes_ = 0;
     std::size_t job_bytes_ = 0;
     std::size_t limit_ = 0;
@@ -88,10 +100,13 @@ private:
     struct Message {
         std::uint64_t push_id;
         std::string payload;
+        unsigned failures = 0;
+        std::string dedup;
     };
     struct Queue {
         std::deque<Message> ready;
         std::size_t outstanding = 0;
+        std::unordered_map<std::string, std::uint64_t> dedup;
     };
     struct Pending {
         std::string queue;
@@ -104,6 +119,7 @@ private:
     std::unordered_map<std::uint64_t, Time> leases_;
     std::unordered_map<std::string, Queue> queues_;
     std::uint64_t next_id_ = 1;
+    void schedule(std::string queue, Message message, std::optional<Time> due);
 };
 
 } // namespace sunstrike

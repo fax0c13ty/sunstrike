@@ -28,8 +28,11 @@ smoke("KV: TTL, NX, partial UTF-8 replies and recovery after an error", async db
 });
 
 smoke("queue: only the current receipt acknowledges the job", async db => {
-  assert.ok(await db.push("jobs", "poster.png") > 0);
+  const id = await db.push("jobs", "poster.png", { deduplicationKey: "poster" });
+  assert.ok(id > 0);
+  assert.equal(await db.push("jobs", "duplicate", { deduplicationKey: "poster" }), id);
   const job = await db.take("jobs", { lease: "10s" });
+  assert.equal(await db.jobId("jobs", job.receipt), id);
   assert.equal(job.payload, "poster.png");
   assert.equal(await db.depth("jobs"), 1);
   assert.equal(await db.ack("jobs", job.receipt), true);
@@ -51,6 +54,18 @@ smoke("worker: a rejected handler leaves JSON work for redelivery", async db => 
     stop.abort();
   }, { signal: stop.signal });
   assert.equal(await db.depth("render"), 0);
+});
+
+smoke("worker: renews long work and dead-letters repeated failures", async db => {
+  await db.enqueue("long", 1);
+  await db.workOnce("long", async () => {
+    await new Promise(resolve => setTimeout(resolve, 350));
+    assert.equal(await db.take("long"), null);
+  }, { lease: 180 });
+  await db.push("broken", "bad json");
+  await db.workOnce("broken", () => {}, { retries: 0 });
+  assert.equal(await db.depth("broken"), 0);
+  assert.equal((await db.take("broken:dead")).payload, "bad json");
 });
 
 smoke("events: immediate publish and set after subscription acknowledgments", async (db, channel) => {

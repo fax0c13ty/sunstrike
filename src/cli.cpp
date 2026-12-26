@@ -36,8 +36,11 @@ Use single or double quotes for spaces, or backslash escapes (\n, \r, \t).
   EXPIRE key duration
   PTTL key
   DBSIZE
-  QPUSH queue payload [DELAY 1s]
+  QPUSH queue payload [DELAY 1s] [DEDUP key]
   QTAKE queue [LEASE 30s]
+  QID queue receipt
+  QRENEW queue receipt 30s
+  QFAIL queue receipt retries delay deadQueue
   QACK queue receipt
   QLEN queue
   USE path | USE /

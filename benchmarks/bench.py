@@ -4,6 +4,7 @@ import argparse
 import select
 import socket
 import subprocess
+import tempfile
 from contextlib import contextmanager
 from pathlib import Path
 from time import perf_counter_ns
@@ -13,24 +14,26 @@ SERVER = Path(__file__).resolve().parents[1] / "build" / "sunstrike"
 
 
 @contextmanager
-def broker():
-    with subprocess.Popen([SERVER, "--port", "0"], stdout=subprocess.PIPE) as server:
-        try:
-            if not select.select([server.stdout], [], [], 5)[0]:
-                raise RuntimeError("broker startup timed out")
-            ready = server.stdout.readline().strip()
-            prefix = b"READY 127.0.0.1:"
-            if not ready.startswith(prefix):
-                raise RuntimeError(f"unexpected broker startup: {ready!r}")
-            port = int(ready[len(prefix):])
-            with socket.create_connection(("127.0.0.1", port), timeout=5) as sock:
-                yield sock
-        finally:
-            server.terminate()
+def broker(persistent):
+    with tempfile.TemporaryDirectory() as folder:
+        options = ["--data-dir", folder] if persistent else []
+        with subprocess.Popen([SERVER, "--port", "0", *options], stdout=subprocess.PIPE) as server:
             try:
-                server.wait(timeout=3)
-            except subprocess.TimeoutExpired:
-                server.kill()
+                if not select.select([server.stdout], [], [], 5)[0]:
+                    raise RuntimeError("broker startup timed out")
+                ready = server.stdout.readline().strip()
+                prefix = b"READY 127.0.0.1:"
+                if not ready.startswith(prefix):
+                    raise RuntimeError(f"unexpected broker startup: {ready!r}")
+                port = int(ready[len(prefix):])
+                with socket.create_connection(("127.0.0.1", port), timeout=5) as sock:
+                    yield sock
+            finally:
+                server.terminate()
+                try:
+                    server.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    server.kill()
 
 
 def frame(*args):
@@ -102,10 +105,19 @@ def main():
                         help="measured operations per case (default: 10000)")
     parser.add_argument("--warmup", type=int, default=500,
                         help="untimed operations per case (default: 500)")
+    parser.add_argument("--persistent", action="store_true", help="use a temporary data directory")
+    parser.add_argument("--prefill-mib", type=int, default=0, help="resident KV payload before warmup")
     args = parser.parse_args()
     if args.iterations < 1 or args.warmup < 0:
         parser.error("iterations must be positive and warmup must be nonnegative")
-    with broker() as sock, sock.makefile("rb") as stream:
+    if args.prefill_mib < 0:
+        parser.error("prefill must be nonnegative")
+    with broker(args.persistent) as sock, sock.makefile("rb") as stream:
+        print(f"persistent={args.persistent} prefill={args.prefill_mib} MiB")
+        for i in range(2 * args.prefill_mib):
+            sock.sendall(frame(b"SET", f"cache:{i}".encode(), b"x" * (512 * 1024)))
+            if stream.readline() != b"+OK\r\n":
+                raise RuntimeError("prefill failed")
         run(sock, stream, args.iterations, args.warmup)
 
 

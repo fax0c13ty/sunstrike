@@ -164,6 +164,43 @@ void checkpointDelta(const fs::path& dir) {
     rejectCorruption(dir, wal, 52);
 }
 
+void operations(const fs::path& dir) {
+    const auto wal = dir / "sunstrike.wal";
+    std::string edits;
+    {
+        Journal j(dir.string());
+        j.checkpoint("base");
+        check(j.append_changes("first"), "operation append");
+        check(j.append_changes("second"), "second operation");
+    }
+    const auto size = fs::file_size(wal);
+    fs::copy_file(wal, dir / "full");
+    for (auto cut = size - 41; cut < size; ++cut) {
+        fs::copy_file(dir / "full", wal, fs::copy_options::overwrite_existing);
+        fs::resize_file(wal, cut);
+        Journal j(dir.string());
+        check(j.load(edits) == "base" && edits == "first", "torn operation");
+    }
+    fs::copy_file(dir / "full", wal, fs::copy_options::overwrite_existing);
+    {
+        Journal j(dir.string());
+        check(j.load(edits) == "base" && edits == "firstsecond", "ordered replay");
+        check(!j.append_changes(std::string(16 * 1024 * 1024, 'x')), "request compaction");
+    }
+    {
+        std::fstream io(wal, std::ios::binary | std::ios::in | std::ios::out);
+        io.seekp(-1, std::ios::end);
+        io.put('X');
+    }
+    bool rejected = false;
+    try {
+        Journal(dir.string()).load(edits);
+    } catch (const std::runtime_error&) {
+        rejected = true;
+    }
+    check(rejected && fs::file_size(wal) == size, "corrupt operation not rejected");
+}
+
 void compact(const fs::path& dir) {
     std::string data(1024 * 1024, 'a');
     {
@@ -190,6 +227,7 @@ int main() {
         const std::string base(128, 'x');
         tornAppend(box.root / "torn-delta", base, base + "delta");
         incremental(box.root / "incremental");
+        operations(box.root / "operations");
         checkpointDelta(box.root / "checkpoint-delta");
         for (int offset : {7, 16, 32}) {
             auto dir = box.root / std::to_string(offset);

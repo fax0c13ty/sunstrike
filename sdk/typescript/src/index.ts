@@ -9,9 +9,12 @@ export interface BrokerOptions {
 
 export type Duration = number | string;
 export interface SetOptions { ttl?: Duration; nx?: boolean }
-export interface PushOptions { delay?: Duration }
+export interface PushOptions { delay?: Duration; deduplicationKey?: string }
 export interface TakeOptions { lease?: Duration }
-export interface WorkerOptions extends TakeOptions { once?: boolean; signal?: AbortSignal; pollMs?: number }
+export interface RetryOptions { retries?: number; retryDelay?: Duration; deadLetter?: string }
+export interface WorkerOptions extends TakeOptions, RetryOptions {
+  once?: boolean; signal?: AbortSignal; pollMs?: number;
+}
 export interface Job { receipt: number; payload: string }
 export type Handler<T> = (payload: T, job: Job) => void | Promise<void>;
 export interface Subscription {
@@ -22,6 +25,14 @@ export interface Subscription {
 function duration(option: string, value?: Duration): string[] {
   if (value === undefined) return [];
   return [option, typeof value === "number" ? `${value}ms` : value];
+}
+
+function milliseconds(value: Duration): number {
+  const units: Record<string, number> = { ms: 1, s: 1000, m: 60000, h: 3600000, d: 86400000 };
+  const match = /^(\d+)(ms|s|m|h|d)$/.exec(String(value));
+  const ms = typeof value === "number" ? value : match ? Number(match[1]) * units[match[2]!]! : 0;
+  if (!Number.isSafeInteger(ms) || ms < 1 || ms > 365 * 86400000) throw new RangeError("Invalid duration");
+  return ms;
 }
 
 function integer(value: Reply | undefined): number {
@@ -91,7 +102,8 @@ export class Broker {
 
   async push(queue: string, payload: string, options: PushOptions = {}): Promise<number> {
     return integer(await this.send("QPUSH", this.prefix + queue, payload,
-      ...duration("DELAY", options.delay)));
+      ...duration("DELAY", options.delay),
+      ...(options.deduplicationKey === undefined ? [] : ["DEDUP", options.deduplicationKey])));
   }
 
   async enqueue(queue: string, payload: unknown, options?: PushOptions): Promise<number> {
@@ -111,23 +123,70 @@ export class Broker {
     return integer(await this.send("QACK", this.prefix + queue, String(receipt))) === 1;
   }
 
+  async jobId(queue: string, receipt: number): Promise<number | null> {
+    const reply = await this.send("QID", this.prefix + queue, String(receipt));
+    return reply === null ? null : integer(reply);
+  }
+
+  async renew(queue: string, receipt: number, lease: Duration = "30s"): Promise<boolean> {
+    return integer(await this.send("QRENEW", this.prefix + queue, String(receipt),
+      `${milliseconds(lease)}ms`)) === 1;
+  }
+
+  async fail(queue: string, receipt: number, options: RetryOptions = {}): Promise<number> {
+    const { retries = 3, retryDelay = "1s", deadLetter = queue + ":dead" } = options;
+    return integer(await this.send("QFAIL", this.prefix + queue, String(receipt),
+      String(retries), `${milliseconds(retryDelay)}ms`, this.prefix + deadLetter));
+  }
+
   async depth(queue: string): Promise<number> {
     return integer(await this.send("QLEN", this.prefix + queue));
   }
 
-  async workOnce<T = unknown>(queue: string, handler: Handler<T>, options?: TakeOptions): Promise<boolean> {
+  async workOnce<T = unknown>(queue: string, handler: Handler<T>, options: TakeOptions & RetryOptions = {}): Promise<boolean> {
+    const interval = Math.min(2147483647, Math.max(1, milliseconds(options.lease ?? "30s") / 3));
+    if (options.retries !== undefined) {
+      if (!Number.isInteger(options.retries) || options.retries < 0 || options.retries > 1000)
+        throw new RangeError("Expected 0 to 1000 retries");
+      if (options.deadLetter === queue || options.deadLetter === "") throw new Error("Invalid dead-letter queue");
+      milliseconds(options.retryDelay ?? "1s");
+    }
     const job = await this.take(queue, options);
     if (!job) return false;
     const { receipt } = job;
-    await handler(JSON.parse(job.payload) as T, job);
+    let pending: Promise<void> | undefined;
+    let lost = false;
+    const timer = setInterval(() => {
+      if (pending || lost) return;
+      pending = this.renew(queue, receipt, options.lease)
+        .then(ok => { lost = !ok; }, () => { lost = true; })
+        .finally(() => { pending = undefined; });
+    }, interval);
+    let failed = false;
+    try {
+      await handler(JSON.parse(job.payload) as T, job);
+    } catch (error) {
+      if (options.retries === undefined) throw error;
+      failed = true;
+      console.error(`Task failed on ${queue} (receipt ${receipt})`, error);
+    } finally {
+      clearInterval(timer);
+      await pending;
+    }
+    if (lost) throw new Error("Job lease renewal failed");
+    if (failed) {
+      if (!await this.fail(queue, receipt, options)) throw new Error("Job receipt no longer valid");
+      return true;
+    }
     if (!await this.ack(queue, receipt)) throw new Error("Job receipt no longer valid");
     return true;
   }
 
   async worker<T = unknown>(queue: string, handler: Handler<T>, options: WorkerOptions = {}): Promise<boolean> {
     const { signal, pollMs = 100 } = options;
+    const policy = options.once ? options : { retries: 3, ...options };
     while (!this.stopped && !signal?.aborted) {
-      const processed = await this.workOnce(queue, handler, options);
+      const processed = await this.workOnce(queue, handler, policy);
       if (options.once) return processed;
       if (!processed) {
         try {

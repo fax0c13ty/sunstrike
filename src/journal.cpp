@@ -29,6 +29,7 @@ constexpr char snapshot[] = "sunstrike.snapshot";
 constexpr char temporary[] = "sunstrike.snapshot.tmp";
 constexpr std::string_view walMagic = "SSWAL001";
 constexpr std::string_view deltaMagic = "SSWAL002";
+constexpr std::string_view mutationMagic = "SSWAL003";
 constexpr std::string_view snapMagic = "SSSNP001";
 
 #ifdef _WIN32
@@ -279,7 +280,7 @@ void applyDelta(Image& image, std::string_view payload) {
 
 // Returns the length of the valid prefix. Only a partial last WAL frame
 // may be discarded; even the final complete record must pass both CRCs.
-U64 scan(const File& file, bool isSnapshot, Image& image) {
+U64 scan(const File& file, bool isSnapshot, Image& image, std::string* changes = nullptr) {
     const auto magic = isSnapshot ? snapMagic : walMagic;
     const U64 size = file.size();
     const U64 base = image.sequence;
@@ -289,7 +290,8 @@ U64 scan(const File& file, bool isSnapshot, Image& image) {
         auto buffer = file.read(pos, std::min(headerSize, size - pos));
         std::string_view header(buffer);
         const bool patch = !isSnapshot && header.substr(0, 8) == deltaMagic.substr(0, header.size());
-        require(patch || header.substr(0, 8) == magic.substr(0, header.size()));
+        const bool mutation = !isSnapshot && header.substr(0, 8) == mutationMagic.substr(0, header.size());
+        require(patch || mutation || header.substr(0, 8) == magic.substr(0, header.size()));
         if (header.size() < 16) break;
         U64 sequence = get(header.substr(8, 8));
         require(sequence != 0);
@@ -303,6 +305,7 @@ U64 scan(const File& file, bool isSnapshot, Image& image) {
         U64 length = get(header.substr(16, 8));
         if (!isSnapshot) require(length < walLimit);
         if (patch) require(length >= deltaHeader);
+        if (mutation) require(length > 4);
         if (length > size - pos - headerSize) break;
         auto data = file.read(pos + headerSize, length);
         const auto checksum = crc(data);
@@ -310,8 +313,14 @@ U64 scan(const File& file, bool isSnapshot, Image& image) {
         // Stale frames still need valid CRCs, but their base snapshot may
         // already have been replaced. Never apply them to the new image.
         if (sequence > image.sequence) {
-            if (patch) applyDelta(image, data);
-            else image.data = std::move(data);
+            if (mutation) {
+                require(changes && get(std::string_view(data).substr(0, 4)) == image.checksum);
+                changes->append(data, 4);
+            } else {
+                require(!changes || changes->empty());
+                if (patch) applyDelta(image, data);
+                else image.data = std::move(data);
+            }
             image.sequence = sequence;
             image.checksum = checksum;
         }
@@ -337,6 +346,7 @@ struct Journal::Impl {
     U64 bytes = 0;
     bool ready = false;
     bool failed = false;
+    bool operation_mode = false;
 
     explicit Impl(const std::string& path)
         : directory(prepare(path)),
@@ -354,7 +364,7 @@ struct Journal::Impl {
     }
 #endif
 
-    void recover() {
+    void recover(std::string* changes = nullptr) {
         if (failed) throw std::runtime_error("journal failure; reopen required");
         failed = true;
         Image image;
@@ -368,19 +378,38 @@ struct Journal::Impl {
 #endif
 
         U64 base = image.sequence;
-        bytes = scan(wal, false, image);
+        bytes = scan(wal, false, image, changes);
         // Crash after snapshot rename but before WAL reset: the snapshot
         // owns a newer sequence than every frame in the old WAL.
         if (base == image.sequence) bytes = 0;
         if (bytes != wal.size()) wal.truncate(bytes);
         current = std::move(image);
+        operation_mode = changes != nullptr;
         ready = true;
         failed = false;
+    }
+
+    bool append_changes(std::string_view changes) {
+        if (failed || !ready) throw std::runtime_error("load journal before appending changes");
+        if (changes.empty()) throw std::logic_error("empty broker mutation");
+        if (bytes + headerSize + 4 + changes.size() >= walLimit) return false;
+        if (current.sequence == std::numeric_limits<U64>::max()) throw std::overflow_error("journal full");
+        operation_mode = true;
+        current.data.reset();
+        std::string payload;
+        put(payload, current.checksum, 4);
+        payload += changes;
+        failed = true;
+        current.checksum = record(wal, mutationMagic, ++current.sequence, payload);
+        bytes += headerSize + payload.size();
+        failed = false;
+        return true;
     }
 
     void commit(std::string_view state, bool compact) {
         if (failed) throw std::runtime_error("journal failure; reopen required");
         if (!ready) recover();
+        if (operation_mode && !compact) throw std::logic_error("cannot mix image and operation appends");
         if (current.sequence == std::numeric_limits<U64>::max()) throw std::overflow_error("journal full");
         const U64 limit = compact || bytes + headerSize >= walLimit ? 0 : walLimit - bytes - headerSize;
         auto patch = limit ? delta(current, state, limit) : std::nullopt;
@@ -411,7 +440,7 @@ struct Journal::Impl {
             current.checksum = record(wal, patch ? deltaMagic : walMagic, sequence, payload);
             bytes += headerSize + payload.size();
         }
-        current.data = state;
+        if (!operation_mode) current.data = state;
         failed = false;
     }
 };
@@ -422,6 +451,12 @@ std::optional<std::string> Journal::load() {
     impl_->recover();
     return impl_->current.data;
 }
+std::optional<std::string> Journal::load(std::string& changes) {
+    changes.clear();
+    impl_->recover(&changes);
+    return std::move(impl_->current.data);
+}
+bool Journal::append_changes(std::string_view changes) { return impl_->append_changes(changes); }
 void Journal::append(std::string_view state) { impl_->commit(state, false); }
 void Journal::checkpoint(std::string_view state) { impl_->commit(state, true); }
 
