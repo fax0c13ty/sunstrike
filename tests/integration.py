@@ -104,6 +104,7 @@ class Integration(unittest.TestCase):
                 self.cli("SAVE")
                 self.cli("QPUSH", "jobs", "recover")
                 receipt, _ = self.cli("QTAKE", "jobs")
+                self.cli("QPUSH", "scheduled", "due", "DELAY", "50ms")
                 self.cli("SET", "expire", "soon", "TTL", "50ms")
                 server.kill()
                 server.wait(3)
@@ -111,6 +112,7 @@ class Integration(unittest.TestCase):
             with self.isolated("--data-dir", directory):
                 self.assertEqual(self.cli("GET", "name"), ["sunstrike"])
                 self.assertEqual(self.cli("GET", "expire"), ["(nil)"])
+                self.assertEqual(self.cli("QTAKE", "scheduled")[1:], ["due"])
                 new, data = self.cli("QTAKE", "jobs")
                 self.assertEqual(data, "recover")
                 self.assertNotEqual(new, receipt)
@@ -118,6 +120,32 @@ class Integration(unittest.TestCase):
                 self.assertEqual(self.cli("QACK", "jobs", new), ["1"])
             with self.isolated("--data-dir", directory):
                 self.assertEqual(self.cli("QLEN", "jobs"), ["0"])
+
+    def test_restart_without_save(self):
+        with tempfile.TemporaryDirectory() as directory:
+            with self.isolated("--data-dir", directory) as server:
+                self.assertEqual(self.cli("SET", "live", "value", "TTL", "1h"), ["OK"])
+                self.cli("QPUSH", "jobs", "later", "DELAY", "1h")
+                for payload in ("done", "retry", "first", "second"):
+                    self.cli("QPUSH", "jobs", payload)
+                done, _ = self.cli("QTAKE", "jobs", "LEASE", "1h")
+                stale, _ = self.cli("QTAKE", "jobs", "LEASE", "1h")
+                # No later write or graceful checkpoint can mask a lost ACK.
+                self.assertEqual(self.cli("QACK", "jobs", done), ["1"])
+                server.kill()
+                server.wait(3)
+
+            with self.isolated("--data-dir", directory):
+                self.assertEqual(self.cli("GET", "live"), ["value"])
+                self.assertGreater(int(self.cli("PTTL", "live")[0]), 0)
+                self.assertEqual(self.cli("QLEN", "jobs"), ["4"])
+                for expected in ("first", "second", "retry"):
+                    receipt, payload = self.cli("QTAKE", "jobs", "LEASE", "1h")
+                    self.assertEqual(payload, expected)
+                    self.assertEqual(self.cli("QACK", "jobs", stale), ["0"])
+                    self.assertEqual(self.cli("QACK", "jobs", receipt), ["1"])
+                self.assertEqual(self.cli("QLEN", "jobs"), ["1"])
+                self.assertEqual(self.cli("QTAKE", "jobs"), ["(nil)"])
 
     def test_namespaces(self):
         with self.isolated():

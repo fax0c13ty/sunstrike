@@ -1,11 +1,28 @@
 name: CMake CI
 
-on: [push, pull_request]
+on: [push, pull_request, workflow_dispatch]
 
 permissions:
   contents: read
 
 jobs:
+  sanitizers:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      CXX: clang++
+      CXXFLAGS: -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Run native tests with ASan and UBSan
+        run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug -DBUILD_TESTING=ON
+          cmake --build build --parallel
+          ctest --test-dir build --output-on-failure
+
   build-and-test:
     strategy:
       fail-fast: false
@@ -35,6 +52,8 @@ jobs:
           python tests/assets.py
           python tests/spa.py
           python tests/fastapi_integration.py
+          python tests/memoize.py
+          python tests/stability.py --seconds ${{ github.event_name == 'workflow_dispatch' && 3600 || 5 }}
           python tests/dev_stack.py
       - uses: actions/setup-node@v4
         with:
