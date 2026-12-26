@@ -2,25 +2,28 @@
 
 import asyncio
 import io
+import json
 import os
 import re
 import runpy
 import signal
 import socket
 import sys
+import tempfile
 from contextlib import asynccontextmanager, redirect_stderr
 from pathlib import Path
 from unittest.mock import Mock, patch
 
 import httpx
 
-from sunstrike import dev
+from sunstrike import AsyncBroker, dev
 
 ROOT = Path(__file__).resolve().parents[1]
 
 
 @asynccontextmanager
-async def stack(mode="dev", app="examples.api:app", *, options=(), cwd=ROOT / "build", env=None):
+async def stack(mode="dev", app="examples.api:app", *, options=(), cwd=ROOT / "build", env=None,
+                offline=None, stop_signal=signal.SIGTERM, events=None):
     process = await asyncio.create_subprocess_exec(
         sys.executable, "-m", "sunstrike.dev", mode, *([app] if app else []),
         "--port", "0", "--broker-port", "0", "--dashboard-port", "0", *options,
@@ -36,6 +39,12 @@ async def stack(mode="dev", app="examples.api:app", *, options=(), cwd=ROOT / "b
     async def logs():
         async for raw in process.stdout:
             line = raw.decode(errors="replace").strip()
+            if events is not None:
+                events.put_nowait(line)
+            if match := re.match(r"Broker: 127.0.0.1:(\d+)", line):
+                addresses["broker_port"] = int(match[1])
+            if offline is not None and line.startswith("Broker offline;"):
+                offline.set()
             if match := re.fullmatch(r"(Dashboard|App|Frontend): (http://127.0.0.1:\d+)", line):
                 addresses[match[1]] = match[2]
             if match := re.search(r"Unix socket: (.+)\)", line):
@@ -55,7 +64,7 @@ async def stack(mode="dev", app="examples.api:app", *, options=(), cwd=ROOT / "b
         yield addresses
     finally:
         if process.returncode is None:
-            process.terminate()
+            process.send_signal(stop_signal)
         await asyncio.wait_for(process.wait(), 20)
         await reader
     assert process.returncode == 0 and not Path(addresses["socket"]).exists()
@@ -106,9 +115,138 @@ def verify_shutdown_race():
             raise AssertionError("SIGTERM permission error was suppressed")
 
 
+async def verify_startup_failure():
+    async def failed(port):
+        process = await asyncio.create_subprocess_exec(
+            sys.executable, "-m", "sunstrike.dev", "dev", "missing_sunstrike_app:app",
+            "--port", str(port), "--broker-port", "0", "--no-dashboard",
+            "--binary", str(ROOT / "build/sunstrike"), "--startup-timeout", "5",
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
+        try:
+            output, _ = await asyncio.wait_for(process.communicate(), 30)
+        finally:
+            if process.returncode is None:
+                process.terminate()
+                await asyncio.wait_for(process.wait(), 20)
+        assert process.returncode == 1 and b"App: http://" not in output, output
+        return output.decode(errors="replace")
+
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        port = listener.getsockname()[1]
+        output = await failed(port)
+        assert f"Port {port} is busy" in output and "Broker:" not in output, output
+
+    output = await failed(0)
+    assert "uvicorn exited unexpectedly" in output, output
+    match = re.search(r"Unix socket: (.+)\)", output)
+    assert match and not Path(match[1]).exists(), output
+
+
+async def verify_broker_exit():
+    with tempfile.TemporaryDirectory() as directory:
+        dist = Path(directory) / "dist"
+        dist.mkdir()
+        (dist / "index.html").write_text("SPA")
+        # Record the managed PID, then replace the wrapper with the real broker.
+        wrapper = Path(directory) / "broker"
+        wrapper.write_text('#!/bin/sh\necho $$ > "$0.pid"\nexec "$SUNSTRIKE_BINARY" "$@"\n')
+        wrapper.chmod(0o700)
+        offline = asyncio.Event()
+        async with stack("serve", options=("--frontend", str(dist), "--binary", str(wrapper),
+                                           "--restart-limit", "0"),
+                         offline=offline, stop_signal=signal.SIGINT) as addresses:
+            async with httpx.AsyncClient(base_url=addresses["App"], trust_env=False) as api:
+                first = await api.get("/api/products")
+                assert first.headers["x-sunstrike-cache"] == "MISS"
+                os.kill(int(wrapper.with_suffix(".pid").read_text()), signal.SIGTERM)
+                await asyncio.wait_for(offline.wait(), 10)
+                result = await api.get("/api/products")
+                assert result.raise_for_status().json() == first.json()
+                assert result.headers["x-sunstrike-cache"] == "BYPASS"
+
+
+async def verify_recovery():
+    events = asyncio.Queue()
+
+    async def until(prefix):
+        async def read():
+            while not (line := await events.get()).startswith(prefix):
+                pass
+            return line
+        return await asyncio.wait_for(read(), 20)
+
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        wrapper = root / "broker"
+        # Simulate a failed first restart before normal recovery.
+        wrapper.write_text('#!/bin/sh\nif test -f "$0.fail"; then exit 7; fi\n'
+                           'echo $$ > "$0.pid"\nexec "$SUNSTRIKE_BINARY" "$@"\n')
+        wrapper.chmod(0o700)
+        studio = root / "studio.py"
+        studio.write_text(
+            "import os, runpy\nfrom pathlib import Path\n"
+            "Path(__file__).with_suffix('.pid').write_text(str(os.getpid()))\n"
+            f"runpy.run_path({str(ROOT / 'dashboard/server.py')!r}, run_name='__main__')\n")
+        options = ("--binary", str(wrapper), "--restart-limit", "2",
+                   "--data-dir", str(root / "data"))
+        async with stack(options=options, events=events,
+                         env={"SUNSTRIKE_DASHBOARD": str(studio)}) as addresses:
+            async def doctor(path, expected):
+                proc = await asyncio.create_subprocess_exec(
+                    sys.executable, "-m", "sunstrike.dev", "doctor", "--json",
+                    "--port", addresses["App"].rsplit(":", 1)[1],
+                    "--dashboard-port", addresses["Dashboard"].rsplit(":", 1)[1],
+                    "--broker-port", str(addresses["broker_port"]), "--health-path", path,
+                    stdout=asyncio.subprocess.PIPE)
+                output, _ = await asyncio.wait_for(proc.communicate(), 8)
+                report = json.loads(output)
+                assert proc.returncode == int(not expected) and report["ok"] == expected, report
+                return {c["service"]: c for c in report["checks"]}
+
+            report = await doctor("/health", True)
+            assert report["broker"]["persistence"]
+            assert not (await doctor("/missing", False))["app"]["ok"]
+            async with AsyncBroker(port=addresses["broker_port"]) as db, \
+                    httpx.AsyncClient(base_url=addresses["App"], trust_env=False) as api:
+                first = await api.get("/products")
+                assert first.headers["x-sunstrike-cache"] == "MISS"
+                await db.push("work", "recover")
+                fail = root / "broker.fail"
+                fail.touch()
+                os.kill(int((root / "broker.pid").read_text()), signal.SIGKILL)
+                os.kill(int((root / "studio.pid").read_text()), signal.SIGKILL)
+                await until("Broker offline;")
+                assert (await api.get("/products")).headers["x-sunstrike-cache"] == "BYPASS"
+                assert not (await doctor("/health", False))["broker"]["ok"]
+                await until("broker exited (status 7); retry 2/2")
+                fail.unlink()
+                await until("broker recovered")
+                assert (await doctor("/health", True))["studio"]["ok"]
+                restored = await api.get("/products")
+                assert restored.headers["x-sunstrike-cache"] == "HIT"
+                assert restored.json() == first.json()
+                job = await db.take("work")
+                assert job and job.payload == "recover"
+                assert await db.ack("work", job.receipt)
+                os.kill(first.json()["origin_pid"], signal.SIGKILL)
+                await until("uvicorn recovered")
+                assert (await api.get("/health")).json()["worker_pid"] != first.json()["origin_pid"]
+                assert (await api.get("/products")).headers["x-sunstrike-cache"] == "HIT"
+                await doctor("/health", True)
+                os.kill(int((root / "broker.pid").read_text()), signal.SIGKILL)
+                await until("broker offline (status")
+                assert (await api.get("/products")).headers["x-sunstrike-cache"] == "BYPASS"
+                print("Recovery: retry, persistence, worker restart, limit and doctor passed.")
+
+
 async def verify():
     verify_cold_start()
     verify_shutdown_race()
+    await verify_startup_failure()
+    await verify_broker_exit()
+    await verify_recovery()
     # Binding an IPv4 loopback listener must not depend on a working resolver.
     dashboard = runpy.run_path(str(ROOT / "dashboard/server.py"))
     with patch("socket.getfqdn", side_effect=AssertionError("unexpected reverse DNS")):

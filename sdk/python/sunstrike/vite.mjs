@@ -30,8 +30,10 @@ function apiProxy(proxy = {}, prefix, target) {
   let matched = false
   for (const [key, value] of Object.entries(proxy)) {
     // Vite treats literal keys as startsWith(), and keys beginning with ^ as regexes.
-    const pattern = key.replaceAll('\\/', '/').startsWith(`^${escaped}`) && new RegExp(key)
-    if (key === prefix || key === `${prefix}/` || key === boundary ||
+    const normalized = key.replaceAll('\\/', '/')
+    const pattern = normalized.startsWith(`^${escaped}`) && new RegExp(key)
+    // A slash-only prefix covers descendants but not the bare path.
+    if (key === prefix || key === `${prefix}/` || normalized === `^${escaped}/` ||
         (pattern && pattern.test(prefix) && pattern.test(`${prefix}/test`))) {
       const options = typeof value === 'string' ? { changeOrigin: true } : value
       routes[boundary] = { ws: true, ...options, target }

@@ -78,6 +78,11 @@ sys.exit(main())
             missing = {"App", "Dashboard", "Broker"} - addresses.keys()
             raise RuntimeError(f"{mode} exited with status {await process.wait()}; missing: {sorted(missing)}")
         port, url, studio = addresses["Broker"], addresses["App"], addresses["Dashboard"]
+        report = json.loads(subprocess.check_output([
+            scripts / "sunstrike", "doctor", "--json", "--broker-port", port,
+            "--port", url.rsplit(":", 1)[1], "--dashboard-port", studio.rsplit(":", 1)[1]
+        ], cwd=root, env=env, timeout=10))
+        assert report["ok"] and len(report["checks"]) == 3, report
         client = scripts / ("sunstrike-cli.exe" if windows else "sunstrike-cli")
         if mode == "serve":
             restored = subprocess.check_output([client, "--port", port, "GET", "ready"],

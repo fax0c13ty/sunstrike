@@ -2,6 +2,7 @@
 
 import asyncio
 import os
+import signal
 import socket
 import subprocess
 import sys
@@ -43,19 +44,26 @@ async def demo():
             assert (await web.get("/docs")).status_code == 200
 
 
-async def custom_proxy(directory):
+async def custom_proxy(directory, key):
     # Exercise an existing project with a stale target, rewrite and unrelated rule.
     (directory / "node_modules").symlink_to(FRONTEND / "node_modules", target_is_directory=True)
     (directory / "package.json").write_text('{"type":"module"}')
     (directory / "vite.config.mjs").write_text("""
+import { writeFileSync } from 'node:fs'
+writeFileSync('vite.pid', String(process.pid))
 export default { server: { proxy: {
-  '/backend': { target: 'http://127.0.0.1:1', rewrite: url => url.replace(/^\\/backend/, '') },
+  '^/backend/search/': { target: 'http://127.0.0.1:1', bypass: (_req, res) => {
+    res.setHeader('X-Project-Proxy', 'search')
+    return false
+  } },
+  '%s': { target: 'http://127.0.0.1:1', rewrite: url => url.replace(/^\\/backend\\/?/, '/') },
   '/other': { target: 'http://127.0.0.1:1', bypass: (_req, res) => {
     res.setHeader('X-Project-Proxy', 'preserved')
     return false
   } },
 } } }
-""")
+""" % key)
+    (directory / "index.html").write_text("<p>Project home</p>")
     (directory / "sample.py").write_text("""
 from fastapi import FastAPI, WebSocket
 app = FastAPI()
@@ -69,11 +77,22 @@ async def events(ws: WebSocket):
     await ws.close()
 """)
     options = ("--frontend", ".", "--frontend-port", "0", "--api-prefix", "/backend")
-    async with stack(app="sample:app", options=options, cwd=directory) as urls:
+    events = asyncio.Queue()
+    async with stack(app="sample:app", options=options, cwd=directory, events=events) as urls:
         async with httpx.AsyncClient(base_url=urls["Frontend"], trust_env=False) as web:
             response = await web.get("/backend/?value=hello")
             assert response.json() == {"echo": "hello"}
+            assert (await web.get("/backend?value=root")).json() == {"echo": "root"}
+            assert (await web.get("/backend/search/items")).headers["x-project-proxy"] == "search"
+            assert "Project home" in (await web.get("/backend-ui", headers=HTML)).text
             assert (await web.get("/other")).headers["x-project-proxy"] == "preserved"
+            if key.startswith("^"):
+                os.kill(int((directory / "vite.pid").read_text()), signal.SIGKILL)
+                async def wait_for_restart():
+                    while not (await events.get()).startswith("vite recovered"):
+                        pass
+                await asyncio.wait_for(wait_for_restart(), 20)
+                assert (await web.get("/backend/?value=again")).json() == {"echo": "again"}
         async with connect(urls["Frontend"].replace("http:", "ws:") + "/backend/events") as ws:
             await ws.send("sunstrike")
             assert await asyncio.wait_for(ws.recv(), 3) == "sunstrike"
@@ -101,8 +120,9 @@ def failures():
 async def main():
     failures()
     await demo()
-    with tempfile.TemporaryDirectory(dir=ROOT / "build") as temp:
-        await custom_proxy(Path(temp))
+    for key in ("/backend", "^/backend/"):
+        with tempfile.TemporaryDirectory(dir=ROOT / "build") as temp:
+            await custom_proxy(Path(temp), key)
     print("Fullstack dev, proxy, WebSocket, SPA, failure and shutdown checks passed.")
 
 

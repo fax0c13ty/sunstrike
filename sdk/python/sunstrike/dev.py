@@ -1,6 +1,7 @@
 """Run a local Sunstrike broker, FastAPI, Studio and an optional frontend."""
 
 import argparse
+from dataclasses import dataclass
 import errno
 import os
 from pathlib import Path
@@ -9,13 +10,14 @@ import queue
 import shutil
 import signal
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
 import threading
 import time
 
-from . import _docs
+from . import _docs, _doctor
 from .ai_init import init_ai
 from .discovery import discover_app, discover_frontend
 
@@ -89,12 +91,22 @@ class _Shutdown(Exception):
     pass
 
 
+@dataclass
+class _Recovery:
+    attempts: int = 0
+    retry_at: float | None = None
+    deadline: float | None = None
+    healthy_since: float = 0
+    disabled: bool = False
+
+
 class _Supervisor:
     def __init__(self):
         self.children = {}
+        self.commands = {}
         self.stopping = False
         self.ready = False
-        self.offline = False
+        self.closed = set()
 
     def stop(self, signum, frame):
         # Do not interrupt Popen between spawning and recording a child.
@@ -103,15 +115,11 @@ class _Supervisor:
     def check(self):
         if self.stopping:
             raise _Shutdown
+        if self.ready:
+            return  # supervise() handles exits independently after initial startup.
         for name, child in self.children.items():
             status = child.poll()
             if status is not None:
-                if name == "broker" and self.ready:
-                    if not self.offline:
-                        print("Broker offline; HTTP cache bypassed. Restart the stack to recover.",
-                              file=sys.stderr, flush=True)
-                        self.offline = True
-                    continue
                 raise RuntimeError(f"{name} exited unexpectedly (status {status})")
 
     def start(self, name, command, **kwargs):
@@ -123,11 +131,13 @@ class _Supervisor:
         # A supervisor control pipe may already have a blocking reader on Windows.
         # None of the managed services are interactive.
         child = subprocess.Popen(command, stdin=subprocess.DEVNULL, **kwargs)
+        self.closed.discard(name)
         self.children[name] = child
+        self.commands[name] = (command, kwargs)
         return child
 
-    def broker_port(self, child):
-        deadline = time.monotonic() + 10
+    @staticmethod
+    def _broker_lines(child):
         # Windows selectors cannot wait for a subprocess pipe.
         lines = queue.SimpleQueue()
 
@@ -139,6 +149,11 @@ class _Supervisor:
             lines.put(None)
 
         threading.Thread(target=read_ready, daemon=True).start()
+        return lines
+
+    def broker_port(self, child, timeout=10):
+        deadline = time.monotonic() + timeout
+        lines = self._broker_lines(child)
         while time.monotonic() < deadline:
             self.check()
             try:
@@ -152,6 +167,120 @@ class _Supervisor:
                 return int(match[1])
             print(line.decode(errors="replace"), flush=True)
         raise RuntimeError("timed out waiting for broker READY")
+
+    @staticmethod
+    def _schedule(name, state, status, limit, persistent):
+        if name == "broker":
+            storage = "persistence enabled" if persistent else "in-memory state lost"
+            print(f"Broker offline; HTTP cache bypassed; {storage}.", file=sys.stderr, flush=True)
+        if state.attempts >= limit:
+            message = f"{name} offline (status {status}); restart limit reached"
+            if name == "uvicorn" or (not limit and name != "broker"):
+                raise RuntimeError(message)
+            print(message + ". Restart the stack to recover.", file=sys.stderr, flush=True)
+            state.disabled = True
+            return
+        delay = min(30, 2 ** min(state.attempts, 5))
+        state.retry_at = time.monotonic() + delay
+        print(f"{name} exited (status {status}); retry {state.attempts + 1}/"
+              f"{limit} in {delay}s", file=sys.stderr, flush=True)
+
+    @staticmethod
+    def _listening(port):
+        try:
+            with socket.create_connection((HOST, port), timeout=0.1):
+                return True
+        except OSError:
+            return False
+
+    @staticmethod
+    def _socket_node(path):
+        if os.name != "nt":
+            try:
+                node = path.lstat()
+            except FileNotFoundError:
+                return None
+            if stat.S_ISSOCK(node.st_mode):
+                return node
+        return None
+
+    def supervise(self, args, endpoints, port, path):
+        """Restart only failed services, keeping the other listeners available."""
+        ports = {"uvicorn": endpoints["App"], "dashboard": endpoints.get("Dashboard"),
+                 "vite": endpoints.get("Frontend")}
+        # Reuse the actual port chosen for --broker-port 0. Existing workers,
+        # Studio and external clients cannot discover a new address.
+        broker_command, _ = self.commands["broker"]
+        broker_command[broker_command.index("--port") + 1] = str(port)
+        node = self._socket_node(path)
+        data = Path(args.data_dir) if args.data_dir else None
+        original = data.stat() if data else None
+        states = {name: _Recovery() for name in self.children}
+        lines = None
+        self.ready = True
+        while True:
+            self.check()
+            for name, child in self.children.items():
+                state = states[name]
+                if state.disabled:
+                    continue
+                now = time.monotonic()
+                status = child.poll()
+                if status is None:
+                    if state.deadline is None:
+                        if state.attempts and now - state.healthy_since >= 60:
+                            state.attempts = 0
+                        continue
+                    if name == "broker":
+                        try:
+                            line = lines.get_nowait()
+                        except queue.Empty:
+                            line = b""
+                        ready = line is not None and line.strip() == f"READY {HOST}:{port}".encode()
+                        if ready and os.name != "nt":
+                            node = self._socket_node(path)
+                            ready = node is not None
+                    else:
+                        ready = self._listening(ports[name])
+                    if ready:
+                        state.deadline = None
+                        state.healthy_since = now
+                        print(f"{name} recovered (pid {child.pid})", flush=True)
+                    elif now >= state.deadline:
+                        print(f"{name} restart timed out", file=sys.stderr, flush=True)
+                        self._close_child(name, child)
+                    continue
+
+                if state.retry_at is None:
+                    self._close_child(name, child)
+                    state.deadline = None
+                    self._schedule(name, state, status, args.restart_limit, args.data_dir)
+                    continue
+                if now < state.retry_at:
+                    continue
+                state.retry_at = None
+                state.attempts += 1
+                command, kwargs = self.commands[name]
+                try:
+                    if name == "broker":
+                        # Never silently create an empty store after a mount disappears.
+                        if data and (not os.path.samestat(original, data.stat())
+                                     or not (data / "sunstrike.wal").is_file()):
+                            raise RuntimeError("original data directory or journal unavailable")
+                        # SIGKILL can leave our private socket node behind.
+                        current = self._socket_node(path)
+                        if node and current and os.path.samestat(node, current):
+                            path.unlink()
+                    else:
+                        _http_port(ports[name], f"{name} port")
+                    replacement = self.start(name, command, **kwargs)
+                except (OSError, RuntimeError) as exc:
+                    print(f"Cannot restart {name}: {exc}", file=sys.stderr, flush=True)
+                    continue
+                state.deadline = time.monotonic() + args.startup_timeout
+                if name == "broker":
+                    lines = self._broker_lines(replacement)
+            time.sleep(0.1)
 
     def wait_http(self, endpoints, timeout):
         pending = endpoints.copy()
@@ -186,20 +315,26 @@ class _Supervisor:
         errors = []
         for name, child in reversed(self.children.items()):
             try:
-                if name == "broker" and child.poll() is not None:
-                    continue
+                self._close_child(name, child)
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                errors.append(f"{name} (pid {child.pid}): {exc}")
+        if errors:
+            raise RuntimeError("Shutdown failed: " + "; ".join(errors))
+
+    def _close_child(self, name, child):
+        if name in self.closed:
+            return
+        try:
+            if name != "broker" or child.poll() is None:
                 if os.name == "nt":
                     self._close_windows(child)
                 else:
                     self._close_posix(child)
                 child.wait(timeout=5)
-            except (OSError, subprocess.TimeoutExpired) as exc:
-                errors.append(f"{name} (pid {child.pid}): {exc}")
-            finally:
-                if child.stdout and child.poll() is not None:
-                    child.stdout.close()
-        if errors:
-            raise RuntimeError("Shutdown failed: " + "; ".join(errors))
+            self.closed.add(name)
+        finally:
+            if child.stdout and child.poll() is not None:
+                child.stdout.close()
 
     @staticmethod
     def _close_windows(child):
@@ -321,7 +456,7 @@ def _run(args, supervisor, directory):
     if args.max_bytes is not None:
         command.extend(["--max-bytes", str(args.max_bytes)])
     broker = supervisor.start("broker", command, stdout=subprocess.PIPE)
-    port = supervisor.broker_port(broker)
+    port = supervisor.broker_port(broker, args.startup_timeout)
     env = dict(os.environ, SUNSTRIKE_PORT=str(port))
     if os.name == "nt":
         env.pop("SUNSTRIKE_SOCKET", None)
@@ -359,12 +494,9 @@ def _run(args, supervisor, directory):
                          cwd=frontend)
     supervisor.wait_http(endpoints, args.startup_timeout)
     supervisor.check()
-    supervisor.ready = True
     for name, number in endpoints.items():
         print(f"{name}: http://{HOST}:{number}", flush=True)
-    while True:
-        supervisor.check()
-        time.sleep(0.1)
+    supervisor.supervise(args, endpoints, port, path)
 
 
 def client():
@@ -379,6 +511,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(prog="sunstrike", description=__doc__)
     modes = parser.add_subparsers(dest="mode", required=True)
     _docs.add_parser(modes)
+    _doctor.add_parser(modes)
     init = modes.add_parser("init", help="prepare project instructions for coding agents")
     init.add_argument("--ai", action="store_true", required=True, help="add local Sunstrike guidance")
     init.add_argument("--dry-run", action="store_true", help="preview changes without writing files")
@@ -392,8 +525,10 @@ def main(argv=None):
         command.add_argument("--broker-port", type=int, default=6380)
         command.add_argument("--dashboard-port", type=int, default=8080)
         command.add_argument("--workers", type=int, default=1)
+        command.add_argument("--restart-limit", type=int, default=5, metavar="N",
+                             help="restarts per service after startup (default: 5, 0 disables)")
         command.add_argument("--startup-timeout", type=int, default=STARTUP_TIMEOUT, metavar="SECONDS",
-                             help="HTTP startup timeout after broker readiness (default: %(default)s)")
+                             help="timeout for broker and HTTP startup phases (default: %(default)s)")
         command.add_argument("--no-dashboard", action="store_true")
         command.add_argument("--data-dir")
         command.add_argument("--max-bytes", type=int)
@@ -407,6 +542,8 @@ def main(argv=None):
                        help="public build output containing index.html")
     serve.set_defaults(reload=False, frontend_port=None, no_frontend=False)
     args = parser.parse_args(argv)
+    if args.mode == "doctor":
+        return _doctor.run(args)
     if args.mode in {"docs", "init"}:
         try:
             if args.mode == "docs":
@@ -429,6 +566,8 @@ def main(argv=None):
         command.error("--workers must be positive and must be 1 with --reload")
     if args.startup_timeout < 1:
         command.error("--startup-timeout must be positive")
+    if args.restart_limit < 0:
+        command.error("--restart-limit must be nonnegative")
     if args.max_bytes is not None and args.max_bytes < 0:
         command.error("--max-bytes must be nonnegative")
 
