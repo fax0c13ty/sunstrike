@@ -26,13 +26,16 @@ def _encode(arg: bytes | str | int) -> bytes:
     raise TypeError("Command arguments must be bytes, str or int")
 
 
-async def _read(reader: asyncio.StreamReader):
+async def _read(reader: asyncio.StreamReader, *, nested: bool = False):
     line = await reader.readuntil(b"\r\n")
     tag, value = line[:1], line[1:-2]
     if tag == b"+":
         return value
     if tag == b"-":
-        raise BrokerError(value.decode(errors="replace"))
+        error = BrokerError(value.decode(errors="replace"))
+        if nested:
+            raise error  # Unread elements may remain in the array.
+        return error
     if tag == b":":
         return int(value)
     if tag not in (b"$", b"*"):
@@ -43,7 +46,7 @@ async def _read(reader: asyncio.StreamReader):
     if size < 0:
         raise ConnectionError("Invalid RESP length")
     if tag == b"*":
-        return [await _read(reader) for _ in range(size)]
+        return [await _read(reader, nested=True) for _ in range(size)]
     data = await reader.readexactly(size + 2)
     if not data.endswith(b"\r\n"):
         raise ConnectionError("Invalid RESP bulk terminator")
@@ -120,8 +123,12 @@ class AsyncBroker:
         async with self._slots:
             if self._closed:
                 raise ConnectionError("Broker is closed")
-            if self._idle:
+            while self._idle:
                 reader, writer = self._idle.pop()
+                if not (reader.at_eof() or reader.exception() or writer.is_closing()):
+                    break
+                self._writers.discard(writer)
+                writer.transport.abort()
             else:
                 if self._path is not None:
                     reader, writer = await asyncio.open_unix_connection(self._path)
@@ -141,6 +148,8 @@ class AsyncBroker:
                 raise
             if not self._closed:
                 self._idle.append((reader, writer))
+            if isinstance(reply, BrokerError):
+                raise reply
             return reply
 
     async def get(self, key: str) -> str | None:

@@ -7,6 +7,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from fastapi import Depends, FastAPI
 from fastapi.responses import JSONResponse
@@ -156,6 +157,90 @@ class Integration(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await pending, 3)
         self.assertEqual(await compute(), 4)
         self.assertEqual(await compute(), 4)
+
+    async def test_cancel_lease_acquisition(self):
+        sun = Sunstrike(FastAPI(), broker=self.db, wait=0)
+        acquired = asyncio.Event()
+        command = self.db.command
+
+        async def interrupt_read(*args):
+            if args[0] == "GET" and acquired.is_set():
+                await asyncio.Future()
+            reply = await command(*args)
+            if args[0] == "SET" and args[1].endswith(":lock") and reply:
+                acquired.set()
+            return reply
+
+        @sun.memoize()
+        async def compute():
+            return 42
+
+        with patch.object(self.db, "command", interrupt_read):
+            task = asyncio.create_task(compute())
+            await asyncio.wait_for(acquired.wait(), 2)
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+        self.assertFalse(any(k.endswith(b":lock") for k in await command("KEYS")))
+        self.assertEqual(await compute(), 42)
+
+    async def test_repair_cached_response(self):
+        app = FastAPI()
+        sun = Sunstrike(app, broker=self.db)
+        calls = 0
+
+        @app.get("/catalog")
+        @sun.cache("1m", stale="2m")
+        async def catalog():
+            nonlocal calls
+            calls += 1
+            await asyncio.sleep(0.02)
+            return calls
+
+        client = self.client(app)
+        self.assertEqual((await client.get("/catalog")).json(), 1)
+        key, = [k for k in await self.db.command("KEYS") if b":tag:" not in k]
+        valid = await self.db.command("GET", key)
+
+        # An old reader must not delete a newer response from a concurrent writer.
+        await self.db.command("SET", key, valid[:8] + b"old format")
+        command = self.db.command
+
+        async def replace_before_delete(*args):
+            if args[:2] == ("DELIF", key.decode()):
+                await command("SET", key, valid, "TTL", "1m")
+            return await command(*args)
+
+        with patch.object(self.db, "command", replace_before_delete):
+            response = await client.get("/catalog")
+        self.assertEqual(response.json(), 1)
+        self.assertEqual(calls, 1)
+
+        for invalid in (b"short", valid[:8] + b"old format", bytes(8) + b"old format", valid[:-1]):
+            await command("SET", key, invalid, "TTL", "1m")
+            before = calls
+            results = await asyncio.gather(*(client.get("/catalog") for _ in range(8)))
+            self.assertEqual(calls, before + 1)
+            self.assertEqual({r.json() for r in results}, {calls})
+            self.assertEqual(sum(r.headers["x-sunstrike-cache"] == "MISS" for r in results), 1)
+            self.assertEqual((await client.get("/catalog")).headers["x-sunstrike-cache"], "HIT")
+
+    async def test_repair_memoized_result(self):
+        sun = Sunstrike(FastAPI(), broker=self.db)
+        calls = 0
+
+        @sun.memoize("1m")
+        async def compute():
+            nonlocal calls
+            calls += 1
+            return None
+
+        await compute()
+        key, = [k for k in await self.db.command("KEYS") if b":tag:" not in k]
+        await self.db.command("SET", key, bytes(8) + b"invalid JSON", "TTL", "1m")
+        self.assertIsNone(await compute())
+        self.assertIsNone(await compute())
+        self.assertEqual(calls, 2)
 
     async def test_atomic_commands(self):
         cmd = self.db.command

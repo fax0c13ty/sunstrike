@@ -48,8 +48,20 @@ def _encode(response):
 
 def _decode(data):
     metadata, body = data.split(b"\n", 1)
+    headers = json.loads(metadata)
+    if not isinstance(headers, list):
+        raise ValueError("Invalid cached headers")
     response = Response(body)
-    response.raw_headers = [(k.encode("latin1"), v.encode("latin1")) for k, v in json.loads(metadata)]
+    response.raw_headers = []
+    for pair in headers:
+        if not isinstance(pair, list) or len(pair) != 2:
+            raise ValueError("Invalid cached header pair")
+        name, value = pair
+        if name not in _stored_headers or not isinstance(value, str):
+            raise ValueError("Invalid cached header")
+        if name == "content-length" and int(value) != len(body):
+            raise ValueError("Incomplete cached response")
+        response.raw_headers.append((name.encode("latin1"), value.encode("latin1")))
     return response
 
 
@@ -200,13 +212,9 @@ class Sunstrike:
         identity = ["http", request.url.scheme, request.scope.get("root_path", ""),
                     request.url.path, request.scope["query_string"].hex(),
                     [headers.getlist(name) for name in _vary]]
-        slot = await self._cache.lookup(policy, identity)
-        if slot.value is not None:
-            try:
-                response = _decode(slot.value)
-            except (ValueError, TypeError, AttributeError):
-                await self._cache.finish(slot, policy)
-                return await handler(request)
+        slot = await self._cache.lookup(policy, identity, _decode)
+        if slot.state in ("HIT", "STALE"):
+            response = slot.value
             if slot.token:
                 # Run in this ASGI request after sending the stale body. Only
                 # the lease owner refreshes, including across Uvicorn workers.

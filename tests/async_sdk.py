@@ -99,9 +99,45 @@ async def cleanup():
             raise AssertionError("Expected offline broker to fail immediately")
 
 
+async def reconnect():
+    attempts = 0
+
+    async def peer(reader, writer):
+        nonlocal attempts
+        attempts += 1
+        try:
+            await reader.readuntil(b"PING\r\n")
+            if attempts == 1:
+                writer.write(b"+PONG\r\n")
+            else:
+                writer.write(b"-ERR temporary\r\n")
+                await reader.readuntil(b"PING\r\n")
+                writer.write(b"+PONG\r\n")
+            await writer.drain()
+        except asyncio.IncompleteReadError:
+            pass
+        finally:
+            writer.close()
+
+    async with await asyncio.start_server(peer, "127.0.0.1", 0) as server:
+        async with AsyncBroker(port=server.sockets[0].getsockname()[1], pool_size=1) as db:
+            assert await db.command("PING") == b"PONG"
+            # Wait for the idle connection's FIN, not a scheduling delay.
+            await asyncio.wait_for(db._idle[0][0].read(), 2)
+            try:
+                await db.command("PING")
+            except BrokerError:
+                pass
+            else:
+                raise AssertionError("Expected broker error on new connection")
+            assert await db.command("PING") == b"PONG"
+            assert attempts == 2
+
+
 async def main(port, path):
     await asyncio.gather(smoke(port=port), smoke(socket_path=path))
     await cleanup()
+    await reconnect()
     print("Async Python SDK smoke passed")
 
 

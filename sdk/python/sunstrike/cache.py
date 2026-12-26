@@ -4,6 +4,7 @@ import asyncio
 import hashlib
 import inspect
 import json
+import math
 import re
 import secrets
 import time
@@ -56,7 +57,7 @@ class Lookup:
     """Cache result with an optional lease token for the refresh owner."""
 
     state: Literal["HIT", "MISS", "STALE", "BYPASS"]
-    value: bytes | None = None
+    value: Any = None
     key: str = ""
     token: str = ""
 
@@ -79,7 +80,7 @@ class Cache:
         """Rotate the tag so concurrent older computations cannot repopulate it."""
         await self.broker.command("SET", self.generation(tag), secrets.token_hex(16))
 
-    async def lookup(self, policy: Policy, identity: _Payload) -> Lookup:
+    async def lookup(self, policy: Policy, identity: _Payload, decode: Callable[[bytes], Any]) -> Lookup:
         """Look up a value and try to lease a missing or stale entry."""
         command = self.broker.command
         try:
@@ -95,14 +96,34 @@ class Cache:
             token = secrets.token_hex(16)
             deadline = time.monotonic() + self.wait
             pause = 0.01
+            repaired = False
             while True:
                 value = await command("GET", key)
                 if value is not None:
+                    try:
+                        if len(value) < 8:
+                            raise ValueError("Incomplete cache timestamp")
+                        decoded = decode(value[8:])
+                    except (ValueError, TypeError, RecursionError):
+                        # Compare the exact entry: another worker may already have
+                        # repaired it. Re-enter normal coalescing at most once.
+                        if repaired:
+                            return Lookup("BYPASS")
+                        repaired = True
+                        await command("DELIF", key, value)
+                        continue
                     if not policy.stale or int.from_bytes(value[:8], "big") > time.time_ns():
-                        return Lookup("HIT", value[8:])
-                if await command("SET", key + ":lock", token, "NX", "TTL", self.lease):
-                    # A preceding owner may have committed between GET and SET NX.
-                    current = await command("GET", key)
+                        return Lookup("HIT", decoded)
+                try:
+                    acquired = await command("SET", key + ":lock", token, "NX", "TTL", self.lease)
+                    if acquired:
+                        # A preceding owner may have committed between GET and SET NX.
+                        current = await command("GET", key)
+                except BaseException:
+                    # SET may have reached the broker even if its reply was lost.
+                    await self.finish(Lookup("BYPASS", key=key, token=token), policy)
+                    raise
+                if acquired:
                     if current != value:
                         await command("DELIF", key + ":lock", token)
                         if time.monotonic() >= deadline:
@@ -110,12 +131,15 @@ class Cache:
                         continue
                     if value is None:
                         return Lookup("MISS", key=key, token=token)
-                    return Lookup("STALE", value[8:], key, token)
+                    return Lookup("STALE", decoded, key, token)
                 if value is not None:
-                    return Lookup("STALE", value[8:])
+                    return Lookup("STALE", decoded)
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return Lookup("BYPASS")
+                await asyncio.sleep(min(pause, remaining))
                 if time.monotonic() >= deadline:
                     return Lookup("BYPASS")
-                await asyncio.sleep(pause)
                 pause = min(0.1, pause * 2)
         except Exception:
             return Lookup("BYPASS")
@@ -147,22 +171,38 @@ class Cache:
 
             @wraps(fn)
             async def wrapped(*args, **kwargs):
-                slot = await self.lookup(policy, ["fn", name, args, sorted(kwargs.items())])
-                if slot.value is not None:
-                    try:
-                        return json.loads(slot.value)
-                    except ValueError:
-                        pass
+                try:
+                    native = all(map(_json_native, args)) and _json_native(kwargs)
+                except RecursionError:  # Circular or excessively nested input.
+                    native = False
+                if not native:
+                    return await fn(*args, **kwargs)
+                slot = await self.lookup(policy, ["fn:v2", name, args, kwargs], json.loads)
+                if slot.state == "HIT":
+                    return slot.value
                 data = None
                 try:
                     result = await fn(*args, **kwargs)
                     if slot.token:
                         try:
-                            data = json.dumps(result, allow_nan=False).encode()
-                        except (TypeError, ValueError):
+                            if _json_native(result):
+                                data = json.dumps(result, allow_nan=False).encode()
+                        except (TypeError, ValueError, RecursionError):
                             pass
                     return result
                 finally:
                     await self.finish(slot, policy, data)
             return wrapped
         return decorate
+
+
+def _json_native(value: Any) -> bool:
+    """Reject types that JSON would silently coerce on a round trip."""
+    kind = type(value)
+    if kind is list:
+        return all(map(_json_native, value))
+    if kind is dict:
+        return all(type(k) is str and _json_native(v) for k, v in value.items())
+    if kind is float:
+        return math.isfinite(value)
+    return value is None or kind is str or kind is int or kind is bool
