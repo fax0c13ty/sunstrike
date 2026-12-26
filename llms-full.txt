@@ -559,7 +559,12 @@ For async handlers pass the function directly to
 `await db.worker("totals", total)` on `AsyncBroker`. Alternatively run
 `sunstrike worker tasks:total totals` with a plain function in `tasks.py`.
 
-Both workers renew every third of the lease. Continuous mode logs JSON and
+Both Python workers schedule renewal every third of the lease, counting
+from request start. If the first renewal is due when `take` returns, the
+worker verifies ownership by renewing before calling the handler. A stale
+receipt raises `BrokerError` in one-shot mode; a continuous worker skips it.
+Allow margin for scheduling and network delays: a pause longer than the
+lease can still cause redelivery. Continuous mode logs JSON and
 handler failures and retries three times by default (1s, 2s, 4s), then
 moves the original payload to `totals:dead`. Configure `retries=0` to send
 directly to the dead-letter queue, or set `retry_delay="5s"` and

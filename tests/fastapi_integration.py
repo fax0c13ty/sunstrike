@@ -309,6 +309,24 @@ class Integration(unittest.IsolatedAsyncioTestCase):
             await cmd("INCR", "n")
         self.assertEqual(await cmd("GET", "n"), str(2**63 - 1).encode())
 
+    async def test_async_worker_rejects_expired_delivery(self):
+        command = self.db.command
+
+        async def delayed_take(*args):
+            reply = await command(*args)
+            if args[0] == "QTAKE":
+                await asyncio.sleep(0.1)
+            return reply
+
+        async def expired(_):
+            self.fail("Ran the handler after the lease expired in transit")
+
+        await self.db.enqueue("late", 42)
+        with patch.object(self.db, "command", delayed_take):
+            with self.assertRaisesRegex(BrokerError, "receipt no longer valid"):
+                await self.db.worker("late", expired, lease="50ms", once=True)
+        self.assertEqual((await self.db.take("late")).payload, "42")
+
     async def test_async_worker_survives_bad_jobs(self):
         await self.db.enqueue("work", "broken")
         await self.db.enqueue("work", "slow")
@@ -321,14 +339,14 @@ class Integration(unittest.IsolatedAsyncioTestCase):
                 if handled.count(item) == 2:
                     finished.set()
                 raise ValueError("failed")
-            await asyncio.sleep(0.45)
+            # Complete after the initial lease. Without renewal, the final ACK
+            # fails and the slow job remains outstanding or is delivered twice.
+            await asyncio.sleep(1.25)
 
         with self.assertLogs("sunstrike.worker", level="ERROR"):
-            worker = asyncio.create_task(self.db.worker("work", process, lease="200ms",
-                                         retries=1, retry_delay="1s", poll_interval=0.01))
+            worker = asyncio.create_task(self.db.worker("work", process, lease="1s",
+                                         retries=1, retry_delay="100ms", poll_interval=0.01))
             try:
-                await asyncio.sleep(0.35)
-                self.assertIsNone(await self.db.take("work"))
                 await asyncio.wait_for(finished.wait(), 5)
                 for _ in range(100):
                     if await self.db.depth("work:dead"):

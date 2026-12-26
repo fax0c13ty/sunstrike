@@ -2,9 +2,11 @@
 
 import sys
 import time
+from threading import Event
+from unittest.mock import patch
 from uuid import uuid4
 
-from sunstrike import Broker
+from sunstrike import Broker, BrokerError
 
 
 def smoke(port):
@@ -53,13 +55,48 @@ def smoke(port):
         assert db.worker("render", once=True)
         assert attempts == [payload, payload] and db.depth("render") == 0
 
+        # A delayed QTAKE reply must not start a handler on an expired receipt.
+        request = db._request
+
+        def delayed_take(*args, **kwargs):
+            reply = request(*args, **kwargs)
+            if args[0] == "QTAKE":
+                time.sleep(0.1)
+            return reply
+
         @db.task("long")
-        def process(_):
-            time.sleep(0.4)
-            assert db.take("long") is None
+        def expired(_):
+            raise AssertionError("Ran the handler after the lease expired in transit")
 
         db.enqueue("long", payload)
-        assert db.worker("long", once=True, lease="200ms")
+        with patch.object(db, "_request", delayed_take):
+            try:
+                db.worker("long", once=True, lease="50ms")
+            except BrokerError as exc:
+                assert "receipt no longer valid" in str(exc)
+            else:
+                raise AssertionError("Expected an expired receipt")
+
+        renewed = Event()
+        renew = db.renew
+
+        def observe_renewal(*args):
+            result = renew(*args)
+            if result and time.monotonic() >= original_deadline:
+                renewed.set()
+            return result
+
+        @db.task("long")
+        def process(data):
+            assert data == payload
+            assert renewed.wait(5), "No successful renewal past the original lease"
+            with Broker(port=port, namespace=namespace, timeout=2) as other:
+                assert other.take("long") is None
+
+        # Wait for the broker's acknowledgement, not a particular thread wakeup.
+        with patch.object(db, "renew", observe_renewal):
+            original_deadline = time.monotonic() + 1
+            assert db.worker("long", once=True, lease="1s")
         assert db.depth("long") == 0
         db.push("render", "not JSON")
         assert db.worker("render", once=True, retries=0)

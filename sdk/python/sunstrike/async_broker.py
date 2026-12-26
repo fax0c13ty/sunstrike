@@ -230,16 +230,20 @@ class AsyncBroker:
                      dead_letter: str | None = None) -> bool:
         """Run an async JSON handler with lease renewal and bounded failure retries."""
         interval, attempts, dead = _worker.policy(queue, once, lease, retries, retry_delay, dead_letter)
+        loop = asyncio.get_running_loop()
 
-        async def heartbeat(receipt, done):
+        async def heartbeat(receipt, done, renew_at):
             while not done.is_set():
                 try:
-                    await asyncio.wait_for(done.wait(), interval)
+                    await asyncio.wait_for(done.wait(), renew_at - loop.time())
                 except asyncio.TimeoutError:
+                    renew_at = loop.time() + interval
                     if not await self.renew(queue, receipt, lease):
                         return
 
         while True:
+            # Include the request and task scheduling time in the renewal budget.
+            renew_at = loop.time() + interval
             delivery = await self.command("QTAKE", self._prefix + queue, "LEASE", lease)
             if delivery is None:
                 if once:
@@ -247,8 +251,13 @@ class AsyncBroker:
                 await asyncio.sleep(poll_interval)
                 continue
             receipt, payload = delivery
+            if loop.time() >= renew_at:
+                renew_at = loop.time() + interval
+                if not await self.renew(queue, receipt, lease):
+                    _worker.lost_lease(queue, receipt, once)
+                    continue
             done = asyncio.Event()
-            pulse = asyncio.create_task(heartbeat(receipt, done))
+            pulse = asyncio.create_task(heartbeat(receipt, done, renew_at))
             failed = False
             try:
                 await handler(json.loads(payload.decode()))
@@ -266,9 +275,7 @@ class AsyncBroker:
             else:
                 result = await self.ack(queue, receipt)
             if not result:
-                if once:
-                    raise BrokerError("Task receipt no longer valid")
-                _worker.logger.warning("Lost lease on %s (receipt %s)", queue, receipt)
+                _worker.lost_lease(queue, receipt, once)
             if once:
                 return True
 

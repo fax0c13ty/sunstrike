@@ -3,7 +3,15 @@
 import logging
 import re
 
+from ._resp import BrokerError
+
 logger = logging.getLogger("sunstrike.worker")
+
+
+def lost_lease(queue: str, receipt: int, once: bool) -> None:
+    if once:
+        raise BrokerError("Task receipt no longer valid")
+    logger.warning("Lost lease on %s (receipt %s)", queue, receipt)
 
 
 def milliseconds(text: str) -> int:

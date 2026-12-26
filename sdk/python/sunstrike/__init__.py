@@ -207,14 +207,16 @@ class Broker(AbstractContextManager):
         handler = self._tasks[queue]
         interval, attempts, dead = _worker.policy(queue, once, lease, retries, retry_delay, dead_letter)
 
-        def heartbeat(receipt, done):
-            while not done.wait(interval):
+        def heartbeat(receipt, done, renew_at):
+            while not done.wait(max(0, renew_at - time.monotonic())):
+                renew_at = time.monotonic() + interval
                 if not self.renew(queue, receipt, lease):
                     return
 
         with ThreadPoolExecutor(max_workers=1, thread_name_prefix="sunstrike-lease") as pool:
             while True:
-                # Keep the receipt even when a non-SDK producer sent invalid UTF-8.
+                # The broker starts the lease before we receive the reply or start the thread.
+                renew_at = time.monotonic() + interval
                 delivery = self._request("QTAKE", self._prefix + queue, "LEASE", lease, raw=True)
                 if delivery is None:
                     if once:
@@ -222,8 +224,13 @@ class Broker(AbstractContextManager):
                     time.sleep(poll_interval)
                     continue
                 receipt, payload = delivery
+                if time.monotonic() >= renew_at:
+                    renew_at = time.monotonic() + interval
+                    if not self.renew(queue, receipt, lease):
+                        _worker.lost_lease(queue, receipt, once)
+                        continue
                 done = Event()
-                pulse = pool.submit(heartbeat, receipt, done)
+                pulse = pool.submit(heartbeat, receipt, done, renew_at)
                 failed = False
                 try:
                     handler(json.loads(payload.decode()))
@@ -241,8 +248,6 @@ class Broker(AbstractContextManager):
                 else:
                     result = self.ack(queue, receipt)
                 if not result:
-                    if once:
-                        raise BrokerError("Task receipt no longer valid")
-                    _worker.logger.warning("Lost lease on %s (receipt %s)", queue, receipt)
+                    _worker.lost_lease(queue, receipt, once)
                 if once:
                     return True
