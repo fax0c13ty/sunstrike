@@ -3,10 +3,12 @@
 import inspect
 import json
 import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import AbstractContextManager
-from threading import Lock
+from threading import Event, Lock
 from typing import TYPE_CHECKING, Any, Callable, NamedTuple, TypeVar
 
+from . import _worker
 from ._resp import BrokerError, Connection
 from .async_broker import AsyncBroker, _Payload
 
@@ -100,12 +102,12 @@ class Broker(AbstractContextManager):
             raise ValueError("Use a subscription or the namespace option instead")
         return self._request(*args)
 
-    def _request(self, *args):
+    def _request(self, *args, raw=False):
         with self._lock:
             if self._connection is None:
                 self._connection = Connection(self._address, self._timeout)
             try:
-                return self._connection.request(*args)
+                return self._connection.request(*args, raw=raw)
             except BaseException:
                 # A lost reply doesn't tell us whether the command committed.
                 connection, self._connection = self._connection, None
@@ -133,9 +135,12 @@ class Broker(AbstractContextManager):
         """Return milliseconds left, -1 for no expiry or -2 for a missing key."""
         return self._request("PTTL", self._prefix + key)
 
-    def push(self, queue: str, payload: str, delay: str | None = None) -> int:
+    def push(self, queue: str, payload: str, delay: str | None = None, *,
+             deduplication_key: str | None = None) -> int:
         """Queue a string with an optional delay and return the job ID."""
         options = [] if delay is None else ["DELAY", delay]
+        if deduplication_key is not None:
+            options.extend(["DEDUP", deduplication_key])
         return self._request("QPUSH", self._prefix + queue, payload, *options)
 
     def take(self, queue: str, lease: str | None = None) -> Job | None:
@@ -147,6 +152,21 @@ class Broker(AbstractContextManager):
     def ack(self, queue: str, receipt: int) -> int:
         """Acknowledge a delivery and return 1 for a live receipt, otherwise 0."""
         return self._request("QACK", self._prefix + queue, str(receipt))
+
+    def job_id(self, queue: str, receipt: int) -> int | None:
+        """Return the original push ID for a live receipt."""
+        return self._request("QID", self._prefix + queue, str(receipt))
+
+    def renew(self, queue: str, receipt: int, lease: str = "30s") -> int:
+        """Renew a live lease from now; return 0 for a stale receipt."""
+        return self._request("QRENEW", self._prefix + queue, str(receipt), lease)
+
+    def fail(self, queue: str, receipt: int, *, retries: int = 3, retry_delay: str = "1s",
+             dead_letter: str | None = None) -> int:
+        """Return 1 for retry, 2 for dead-letter transfer or 0 for a stale receipt."""
+        dead = queue + ":dead" if dead_letter is None else dead_letter
+        return self._request("QFAIL", self._prefix + queue, str(receipt), str(retries),
+                             retry_delay, self._prefix + dead)
 
     def depth(self, queue: str) -> int:
         """Count ready, delayed and leased jobs."""
@@ -164,9 +184,10 @@ class Broker(AbstractContextManager):
         """Stream [change, key, action] events matching the namespaced prefix."""
         return Subscription(Connection(self._address, self._timeout), "WATCH", self._prefix + prefix)
 
-    def enqueue(self, queue: str, payload: _Payload, delay: str | None = None) -> int:
+    def enqueue(self, queue: str, payload: _Payload, delay: str | None = None, *,
+                deduplication_key: str | None = None) -> int:
         """Queue a JSON-encoded payload and return the job ID."""
-        return self.push(queue, json.dumps(payload, allow_nan=False), delay)
+        return self.push(queue, json.dumps(payload, allow_nan=False), delay, deduplication_key=deduplication_key)
 
     def task(self, queue: str) -> Callable[[_Handler], _Handler]:
         """Register a synchronous handler for decoded JSON jobs on this queue."""
@@ -180,20 +201,48 @@ class Broker(AbstractContextManager):
         return register
 
     def worker(self, queue: str, *, once: bool = False, lease: str = "30s",
-               poll_interval: float = 0.1) -> bool:
-        """Run until interrupted, acknowledging jobs after the handler succeeds.
-
-        With once=True, poll once and return whether a job ran. Otherwise
-        wait poll_interval seconds between empty polls.
-        """
+               poll_interval: float = 0.1, retries: int | None = None,
+               retry_delay: str = "1s", dead_letter: str | None = None) -> bool:
+        """Renew active leases and acknowledge on success; continuous workers retry failures."""
         handler = self._tasks[queue]
-        while True:
-            job = self.take(queue, lease)
-            if job is not None:
-                handler(json.loads(job.payload))
-                if not self.ack(queue, job.receipt):
-                    raise BrokerError("Task receipt no longer valid")
-            if once:
-                return job is not None
-            if job is None:
-                time.sleep(poll_interval)
+        interval, attempts, dead = _worker.policy(queue, once, lease, retries, retry_delay, dead_letter)
+
+        def heartbeat(receipt, done):
+            while not done.wait(interval):
+                if not self.renew(queue, receipt, lease):
+                    return
+
+        with ThreadPoolExecutor(max_workers=1, thread_name_prefix="sunstrike-lease") as pool:
+            while True:
+                # Keep the receipt even when a non-SDK producer sent invalid UTF-8.
+                delivery = self._request("QTAKE", self._prefix + queue, "LEASE", lease, raw=True)
+                if delivery is None:
+                    if once:
+                        return False
+                    time.sleep(poll_interval)
+                    continue
+                receipt, payload = delivery
+                done = Event()
+                pulse = pool.submit(heartbeat, receipt, done)
+                failed = False
+                try:
+                    handler(json.loads(payload.decode()))
+                except Exception:
+                    if attempts is None:
+                        raise
+                    failed = True
+                    _worker.logger.exception("Task failed on %s (receipt %s)", queue, receipt)
+                finally:
+                    done.set()
+                    pulse.result()
+                if failed and attempts is not None:
+                    result = self.fail(queue, receipt, retries=attempts, retry_delay=retry_delay,
+                                       dead_letter=dead)
+                else:
+                    result = self.ack(queue, receipt)
+                if not result:
+                    if once:
+                        raise BrokerError("Task receipt no longer valid")
+                    _worker.logger.warning("Lost lease on %s (receipt %s)", queue, receipt)
+                if once:
+                    return True

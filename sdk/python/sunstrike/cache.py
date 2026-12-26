@@ -5,7 +5,6 @@ import hashlib
 import inspect
 import json
 import math
-import re
 import secrets
 import time
 from dataclasses import dataclass
@@ -13,20 +12,9 @@ from functools import wraps
 from typing import Any, Callable, Coroutine, Literal, TypeVar
 
 from .async_broker import AsyncBroker, _Payload
+from ._worker import milliseconds
 
 _AsyncFunction = TypeVar("_AsyncFunction", bound=Callable[..., Coroutine[Any, Any, Any]])
-
-
-def milliseconds(text: str) -> int:
-    """Parse a positive cache duration of at most 365 days."""
-    match = re.fullmatch(r"([1-9][0-9]{0,10})(ms|s|m|h|d)", text)
-    if not match:
-        raise ValueError("Expected a duration such as 250ms, 30s or 5m")
-    units = {"ms": 1, "s": 1000, "m": 60000, "h": 3600000, "d": 86400000}
-    value = int(match[1]) * units[match[2]]
-    if value > 365 * units["d"]:
-        raise ValueError("Maximum cache lifetime is 365 days")
-    return value
 
 
 def digest(parts: _Payload) -> str:
@@ -134,13 +122,24 @@ class Cache:
                     return Lookup("STALE", decoded, key, token)
                 if value is not None:
                     return Lookup("STALE", decoded)
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
+                # Follow one owner only. Never queue all waiters behind successive
+                # handlers when the first returned an error or an uncacheable body.
+                owner = await command("GET", key + ":lock")
+                while owner is not None:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        return Lookup("BYPASS")
+                    await asyncio.sleep(min(pause, remaining))
+                    if await command("GET", key + ":lock") != owner:
+                        break
+                    pause = min(0.1, pause * 2)
+                current = await command("GET", key)
+                if current is None:
                     return Lookup("BYPASS")
-                await asyncio.sleep(min(pause, remaining))
-                if time.monotonic() >= deadline:
+                if len(current) < 8:
                     return Lookup("BYPASS")
-                pause = min(0.1, pause * 2)
+                stale = policy.stale and int.from_bytes(current[:8], "big") <= time.time_ns()
+                return Lookup("STALE" if stale else "HIT", decode(current[8:]))
         except Exception:
             return Lookup("BYPASS")
 
@@ -149,17 +148,26 @@ class Cache:
         if not slot.token:
             return
         lock = slot.key + ":lock"
+        release = True
         try:
-            if data is None or len(data) > 1024 * 1024 - 1024:
-                await self.broker.command("DELIF", lock, slot.token)
-            else:
+            if data is not None and len(data) <= 1024 * 1024 - 1024:
                 fresh_until = time.time_ns() + policy.ttl * 1_000_000
-                await self.broker.command("SETIF", lock, slot.token, slot.key,
-                                          fresh_until.to_bytes(8, "big") + data,
-                                          "TTL", f"{policy.ttl + policy.stale}ms")
+                stored = await self.broker.command("SETIF", lock, slot.token, slot.key,
+                                                   fresh_until.to_bytes(8, "big") + data,
+                                                   "TTL", f"{policy.ttl + policy.stale}ms")
+                release = False  # Success consumed the lease, or it is no longer ours.
+                if stored:
+                    return
         except Exception:
-            # The lease itself expires if the broker cannot be reached.
             pass
+        finally:
+            if release:
+                try:
+                    await self.broker.command("DELIF", lock, slot.token)
+                except Exception:
+                    pass  # The lease still expires if the broker is unreachable.
+        if slot.state == "MISS":
+            slot.state = "BYPASS"
 
     def memoize(self, ttl: str = "1m", *, tag: str | None = None) -> Callable[[_AsyncFunction], _AsyncFunction]:
         """Cache a pure async function with JSON-native arguments and results."""

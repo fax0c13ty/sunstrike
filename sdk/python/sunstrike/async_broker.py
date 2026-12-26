@@ -6,8 +6,9 @@ import asyncio
 import json
 import math
 import os
-from typing import TYPE_CHECKING, Any, Literal, TypeAlias, overload
+from typing import TYPE_CHECKING, Any, Awaitable, Callable, Literal, TypeAlias, overload
 
+from . import _worker
 from ._resp import BrokerError
 
 if TYPE_CHECKING:
@@ -100,8 +101,11 @@ class AsyncBroker:
     async def command(self, cmd: Literal["QTAKE"], /, *args: bytes | str | int) -> list | None: ...
 
     @overload
+    async def command(self, cmd: Literal["QID"], /, *args: bytes | str | int) -> int | None: ...
+
+    @overload
     async def command(self, cmd: Literal["DEL", "PTTL", "INCR", "INCRBY", "EXPIRE",
-                                         "QPUSH", "QACK", "QLEN", "PUBLISH"], /,
+                                         "QPUSH", "QACK", "QFAIL", "QRENEW", "QLEN", "PUBLISH"], /,
                       *args: bytes | str | int) -> int: ...
 
     @overload
@@ -185,9 +189,12 @@ class AsyncBroker:
         duration = f"{ttl}s" if isinstance(ttl, int) else ttl
         return await self.command("EXPIRE", self._prefix + key, duration)
 
-    async def push(self, queue: str, payload: str, delay: str | None = None) -> int:
+    async def push(self, queue: str, payload: str, delay: str | None = None, *,
+                   deduplication_key: str | None = None) -> int:
         """Queue a string with an optional delay and return the job ID."""
         options = [] if delay is None else ["DELAY", delay]
+        if deduplication_key is not None:
+            options.extend(["DEDUP", deduplication_key])
         return await self.command("QPUSH", self._prefix + queue, payload, *options)
 
     async def take(self, queue: str, lease: str | None = None) -> Job | None:
@@ -202,13 +209,78 @@ class AsyncBroker:
         """Acknowledge a delivery and return 1 for a live receipt, otherwise 0."""
         return await self.command("QACK", self._prefix + queue, receipt)
 
+    async def job_id(self, queue: str, receipt: int) -> int | None:
+        """Return the original push ID for a live receipt."""
+        return await self.command("QID", self._prefix + queue, receipt)
+
+    async def renew(self, queue: str, receipt: int, lease: str = "30s") -> int:
+        """Renew a live lease from now; return 0 for a stale receipt."""
+        return await self.command("QRENEW", self._prefix + queue, receipt, lease)
+
+    async def fail(self, queue: str, receipt: int, *, retries: int = 3, retry_delay: str = "1s",
+                   dead_letter: str | None = None) -> int:
+        """Return 1 for retry, 2 for dead-letter transfer or 0 for a stale receipt."""
+        dead = queue + ":dead" if dead_letter is None else dead_letter
+        return await self.command("QFAIL", self._prefix + queue, receipt, retries,
+                                  retry_delay, self._prefix + dead)
+
+    async def worker(self, queue: str, handler: Callable[[Any], Awaitable[object]], *,
+                     once: bool = False, lease: str = "30s", poll_interval: float = 0.1,
+                     retries: int | None = None, retry_delay: str = "1s",
+                     dead_letter: str | None = None) -> bool:
+        """Run an async JSON handler with lease renewal and bounded failure retries."""
+        interval, attempts, dead = _worker.policy(queue, once, lease, retries, retry_delay, dead_letter)
+
+        async def heartbeat(receipt, done):
+            while not done.is_set():
+                try:
+                    await asyncio.wait_for(done.wait(), interval)
+                except asyncio.TimeoutError:
+                    if not await self.renew(queue, receipt, lease):
+                        return
+
+        while True:
+            delivery = await self.command("QTAKE", self._prefix + queue, "LEASE", lease)
+            if delivery is None:
+                if once:
+                    return False
+                await asyncio.sleep(poll_interval)
+                continue
+            receipt, payload = delivery
+            done = asyncio.Event()
+            pulse = asyncio.create_task(heartbeat(receipt, done))
+            failed = False
+            try:
+                await handler(json.loads(payload.decode()))
+            except Exception:
+                if attempts is None:
+                    raise
+                failed = True
+                _worker.logger.exception("Task failed on %s (receipt %s)", queue, receipt)
+            finally:
+                done.set()
+                await pulse
+            if failed and attempts is not None:
+                result = await self.fail(queue, receipt, retries=attempts, retry_delay=retry_delay,
+                                         dead_letter=dead)
+            else:
+                result = await self.ack(queue, receipt)
+            if not result:
+                if once:
+                    raise BrokerError("Task receipt no longer valid")
+                _worker.logger.warning("Lost lease on %s (receipt %s)", queue, receipt)
+            if once:
+                return True
+
     async def depth(self, queue: str) -> int:
         """Count ready, delayed and leased jobs."""
         return await self.command("QLEN", self._prefix + queue)
 
-    async def enqueue(self, queue: str, payload: _Payload, delay: str | None = None) -> int:
+    async def enqueue(self, queue: str, payload: _Payload, delay: str | None = None, *,
+                      deduplication_key: str | None = None) -> int:
         """Queue a JSON-encoded payload and return the job ID."""
-        return await self.push(queue, json.dumps(payload, allow_nan=False), delay)
+        return await self.push(queue, json.dumps(payload, allow_nan=False), delay,
+                               deduplication_key=deduplication_key)
 
     async def publish(self, channel: str, message: str) -> int:
         """Publish to a literal channel and count subscribers accepting delivery."""

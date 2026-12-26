@@ -52,6 +52,20 @@ def smoke(port):
         time.sleep(0.1)
         assert db.worker("render", once=True)
         assert attempts == [payload, payload] and db.depth("render") == 0
+
+        @db.task("long")
+        def process(_):
+            time.sleep(0.4)
+            assert db.take("long") is None
+
+        db.enqueue("long", payload)
+        assert db.worker("long", once=True, lease="200ms")
+        assert db.depth("long") == 0
+        db.push("render", "not JSON")
+        assert db.worker("render", once=True, retries=0)
+        dead = db.take("render:dead")
+        assert dead and dead.payload == "not JSON"
+        assert db.ack("render:dead", dead.receipt)
     print("Python SDK smoke passed")
 
 

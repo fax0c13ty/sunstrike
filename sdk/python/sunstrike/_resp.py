@@ -22,7 +22,7 @@ class Connection:
         self.sock.close()
         self.reader.close()
 
-    def request(self, *args):
+    def request(self, *args, raw=False):
         frame = bytearray(f"*{len(args)}\r\n", "ascii")
         for arg in args:
             data = arg.encode("utf-8")
@@ -30,9 +30,9 @@ class Connection:
             frame.extend(data)
             frame.extend(b"\r\n")
         self.sock.sendall(frame)
-        return self.read()
+        return self.read(raw=raw)
 
-    def read(self):
+    def read(self, *, raw=False):
         line = self.reader.readline()
         if not line.endswith(b"\r\n"):
             raise ConnectionError("Broker disconnected during RESP reply")
@@ -50,9 +50,9 @@ class Connection:
             if size < 0:
                 raise ConnectionError("Invalid RESP length")
             if tag == b"*":
-                return [self.read() for _ in range(size)]
+                return [self.read(raw=raw) for _ in range(size)]
             data = self.reader.read(size + 2)
             if len(data) != size + 2 or not data.endswith(b"\r\n"):
                 raise ConnectionError("Incomplete RESP bulk string")
-            return data[:-2].decode()
+            return data[:-2] if raw else data[:-2].decode()
         raise ConnectionError("Unknown RESP reply type")

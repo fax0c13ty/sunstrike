@@ -9,7 +9,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from fastapi import Depends, FastAPI
+from fastapi import Depends, FastAPI, HTTPException
 from fastapi.responses import JSONResponse
 from httpx import ASGITransport, AsyncClient
 
@@ -118,6 +118,57 @@ class Integration(unittest.IsolatedAsyncioTestCase):
             result = await c.get("/public", headers={header: "private"})
             self.assertNotEqual(first.content, result.content)
         self.assertEqual(first.content, (await c.get("/public")).content)
+
+    async def test_uncacheable_waiters_do_not_serialize(self):
+        app = FastAPI()
+        sun = Sunstrike(app, broker=self.db)
+        all_waiting = asyncio.Event()
+        attempts = 0
+        command = self.db.command
+
+        async def observe(*args):
+            nonlocal attempts
+            reply = await command(*args)
+            if args[0] == "SET" and args[1].endswith(":lock"):
+                attempts += 1
+                if attempts == 12:
+                    all_waiting.set()
+            return reply
+
+        @app.get("/missing")
+        @sun.cache()
+        async def missing():
+            await asyncio.wait_for(all_waiting.wait(), 5)
+            raise HTTPException(404)
+
+        c = self.client(app)
+        with patch.object(self.db, "command", observe):
+            results = await asyncio.gather(*(c.get("/missing") for _ in range(12)))
+        self.assertTrue(all(r.status_code == 404 for r in results))
+        self.assertEqual(attempts, 12)
+        self.assertFalse(any(k.endswith(b":lock") for k in await command("KEYS")))
+
+    async def test_rejected_store_releases_lease(self):
+        server = subprocess.Popen([ROOT / "build/sunstrike", "--port", "0", "--max-bytes", "1024"],
+                                  stdout=subprocess.PIPE, text=True)
+        self.addCleanup(server.stdout.close)
+        self.addCleanup(server.wait, 5)
+        self.addCleanup(server.terminate)
+        async with AsyncBroker(port=int(server.stdout.readline().split(":")[1])) as db:
+            app = FastAPI()
+            sun = Sunstrike(app, broker=db)
+
+            @app.get("/large")
+            @sun.cache()
+            async def large():
+                return "x" * 2048
+
+            c = self.client(app)
+            for _ in range(2):
+                response = await c.get("/large")
+                self.assertEqual(response.json(), "x" * 2048)
+                self.assertEqual(response.headers["x-sunstrike-cache"], "BYPASS")
+                self.assertFalse(any(k.endswith(b":lock") for k in await db.command("KEYS")))
 
     async def test_stale_and_invalidation(self):
         app = FastAPI()
@@ -257,6 +308,48 @@ class Integration(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(BrokerError):
             await cmd("INCR", "n")
         self.assertEqual(await cmd("GET", "n"), str(2**63 - 1).encode())
+
+    async def test_async_worker_survives_bad_jobs(self):
+        await self.db.enqueue("work", "broken")
+        await self.db.enqueue("work", "slow")
+        handled = []
+        finished = asyncio.Event()
+
+        async def process(item):
+            handled.append(item)
+            if item == "broken":
+                if handled.count(item) == 2:
+                    finished.set()
+                raise ValueError("failed")
+            await asyncio.sleep(0.45)
+
+        with self.assertLogs("sunstrike.worker", level="ERROR"):
+            worker = asyncio.create_task(self.db.worker("work", process, lease="200ms",
+                                         retries=1, retry_delay="1s", poll_interval=0.01))
+            try:
+                await asyncio.sleep(0.35)
+                self.assertIsNone(await self.db.take("work"))
+                await asyncio.wait_for(finished.wait(), 5)
+                for _ in range(100):
+                    if await self.db.depth("work:dead"):
+                        break
+                    await asyncio.sleep(0.01)
+                self.assertFalse(worker.done())
+                self.assertEqual(await self.db.depth("work"), 0)
+                self.assertEqual(handled, ["broken", "slow", "broken"])
+                self.assertEqual((await self.db.take("work:dead")).payload, '"broken"')
+            finally:
+                worker.cancel()
+                await asyncio.gather(worker, return_exceptions=True)
+
+    async def test_worker_retains_receipt_on_invalid_utf8(self):
+        await self.db.command("QPUSH", "raw", b"\xff")
+        with self.assertLogs("sunstrike.worker", level="ERROR"):
+            self.assertTrue(await self.db.worker("raw", asyncio.sleep, retries=0, once=True))
+        self.assertEqual(await self.db.depth("raw"), 0)
+        receipt, payload = await self.db.command("QTAKE", "raw:dead")
+        self.assertEqual(payload, b"\xff")
+        self.assertTrue(await self.db.ack("raw:dead", receipt))
 
 
 if __name__ == "__main__":

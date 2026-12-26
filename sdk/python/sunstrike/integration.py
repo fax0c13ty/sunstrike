@@ -176,9 +176,10 @@ class Sunstrike:
         """Set expiry as a duration or integer seconds and return 0 if absent."""
         return await self.broker.expire(key, ttl)
 
-    async def enqueue(self, queue: str, payload: _Payload, delay: str | None = None) -> int:
+    async def enqueue(self, queue: str, payload: _Payload, delay: str | None = None, *,
+                      deduplication_key: str | None = None) -> int:
         """Queue a JSON-encoded payload and return the job ID."""
-        return await self.broker.enqueue(queue, payload, delay)
+        return await self.broker.enqueue(queue, payload, delay, deduplication_key=deduplication_key)
 
     async def publish(self, channel: str, message: str) -> int:
         """Publish to a literal channel and count subscribers accepting delivery."""
